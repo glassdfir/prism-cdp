@@ -72,6 +72,10 @@ KIND_RANK = {
 _DOMAIN_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$")
 _HASH_RE = re.compile(r"^[0-9a-f]{32}$|^[0-9a-f]{40}$|^[0-9a-f]{64}$|^[0-9a-f]{128}$")
 _URL_RE = re.compile(r"^(?:https?|ftp)://", re.I)
+# "# Finance, HR subnets" between rows is a note even though it has commas; "#ef5b5b,10.0.1.0/24" is data
+_COMMENT_RE = re.compile(r"^\s*#(?:\s|#|$)")
+# A path or URL prefix ends at one of these, so "https://x.com/login" covers "https://x.com/login?id=1"
+PREFIX_SEPS = "\\/:?#"
 
 
 def _norm_header(h):
@@ -98,13 +102,27 @@ def defang(text):
     return s
 
 
+def _url_host(s):
+    """The hostname of a URL, or None. urlparse raises ValueError on a malformed bracket host ("http://evil[.com/a")."""
+    try:
+        return urlparse(s).hostname
+    except ValueError:
+        return None
+
+
+def _js_escape(s):
+    """Escape a literal for a JavaScript RegExp. re.escape also escapes "-", spaces and other characters, which a
+    pattern with the u flag rejects as invalid escapes."""
+    return re.sub(r"[.*+?^${}()|[\]\\/]", r"\\\g<0>", s)
+
+
 def extract_ip(text):
     """Parse an IPv4 or IPv6 address from bare text, defanged text, ip:port, [ipv6]:port, or a URL."""
     s = defang(text).strip("\"'<>()")
     if not s:
         return None
     if _URL_RE.match(s):
-        host = urlparse(s).hostname
+        host = _url_host(s)
         if not host:
             return None
         s = host
@@ -132,7 +150,7 @@ def extract_domain(text):
     if not s:
         return None
     if _URL_RE.match(s):
-        host = urlparse(s).hostname
+        host = _url_host(s)
         if not host:
             return None
         s = host
@@ -158,7 +176,7 @@ def extract_host_candidates(text):
     if not s:
         return []
     if _URL_RE.match(s):
-        s = urlparse(s).hostname or ""
+        s = _url_host(s) or ""
     if s.count(":") == 1:
         host, port = s.rsplit(":", 1)
         if port.isdigit():
@@ -271,7 +289,7 @@ class LookupTable:
                 if not any(c.strip() for c in row):
                     continue
                 if row[0].lstrip().startswith("#"):
-                    if header is None:
+                    if header is None or _COMMENT_RE.match(row[0]):
                         # The CSV reader split the line at its commas: put them back, or "# keys: hostname, ip"
                         # would lose everything after "hostname"
                         leading_comments.append(delim.join(row))
@@ -342,10 +360,13 @@ class LookupTable:
                 if not h:
                     continue
                 mk = META_COLUMNS.get(h.lower())
-                if mk and mk not in meta:
-                    meta[mk] = v
-                elif h in key_col_names:
+                if h in key_col_names:
+                    # Checked first: "# keys: name" makes a name/title/label column the key; it's still the entry's name
                     key_vals[h] = v
+                    if mk and mk not in meta:
+                        meta[mk] = v
+                elif mk and mk not in meta:
+                    meta[mk] = v
                 elif v:
                     extra[h] = v
 
@@ -562,7 +583,7 @@ class LookupTable:
                 for pref_l, raw_k, entry, col in self._prefixes:
                     if cl.startswith(pref_l):
                         # Respect separator boundaries unless the prefix itself ends on a separator
-                        if len(cl) == len(pref_l) or pref_l[-1] in "\\/:" or cl[len(pref_l)] in "\\/:":
+                        if len(cl) == len(pref_l) or pref_l[-1] in PREFIX_SEPS or cl[len(pref_l)] in PREFIX_SEPS:
                             consider(self._build_hit(entry, "prefix", raw_k, col, cand, len(pref_l)))
                             break
 
@@ -627,7 +648,7 @@ def make_pin_rule(match_text, result):
         # If the hit was a full URL or ip:port, pin the address itself (keep defanged bare IPs intact)
         if ip is not None and (_URL_RE.match(defang(raw)) or (ip.version == 4 and ":" in raw)):
             raw = str(ip)
-        escaped = re.escape(raw)
+        escaped = _js_escape(raw)
         if ip is not None and ip.version == 4:
             # Allow IPv4 followed by :port or preceded by key:10.0.1.21
             pattern = r"(?<![\w.])" + escaped + r"(?![\w]|\.\d)"
@@ -640,15 +661,17 @@ def make_pin_rule(match_text, result):
             dom = extract_domain(raw)
             if dom:
                 raw = dom
-        escaped = re.escape(raw)
+        escaped = _js_escape(raw)
         pattern = r"(?<![\w.-])" + escaped + r"(?![\w.-])"
     elif kind in ("host", "user", "hash", "exact"):
-        escaped = re.escape(raw)
+        if kind == "host" and _URL_RE.match(defang(raw)):
+            raw = _url_host(defang(raw)) or raw  # matched inside a URL: pin the host, not that one URL
+        escaped = _js_escape(raw)
         lead = r"(?<![\w-])" if raw and re.match(r"[\w-]", raw[0]) else ""
         trail = r"(?![\w-])" if raw and re.match(r"[\w-]", raw[-1]) else ""
         pattern = lead + escaped + trail
     else:
-        pattern = re.escape(raw)
+        pattern = _js_escape(raw)
 
     desc_parts = []
     if result.get("desc"):

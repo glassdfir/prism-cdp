@@ -110,7 +110,7 @@ Runs on macOS, Windows and Linux with Python 3.9 or newer, using the standard li
 
 - `--port` and `--attach` both take another port number if you want one. `--port 0` lets the browser pick any free port.
 - `--attach` also accepts `http://host:port` or a `ws://` browser URL.
-- Add `--keep-open` to leave the browser running when you quit. You can then `--attach` again later, or point other tools at it.
+- Add `--keep-open` to leave the browser running when you quit. You can then `--attach` again later, or point other tools at it. On macOS and Linux it needs `--port` too (`--port --keep-open`): the default private pipe closes with Prism, so nothing could attach to the browser afterwards.
 - **Windows always uses a port.** Python can't hand the browser a private pipe there, so the launch opens 61455 (or the port you pick). If something already holds that port, Prism says so and suggests `--attach` or `--port 0`.
 
 **Know what an open port means.** Any program running as you on this computer can connect to `127.0.0.1:61455` and take full control of that browser, including the sessions of every site you're signed in to in the Prism profile. That's why macOS and Linux use the pipe unless you ask for a port. On Windows the port is the only option, so quit Prism when you're done (that closes the browser and the port with it), and keep sensitive sign-ins out of that profile.

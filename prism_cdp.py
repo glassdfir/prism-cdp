@@ -467,6 +467,8 @@ class CDP:
             self._pending.pop(msg["id"], None)
 
     def _dispatch(self, raw):
+        if not raw:
+            return  # a keepalive or the stray empty frame between NUL-delimited pipe messages
         msg = json.loads(raw)
         if "id" in msg:
             fut = self._pending.get(msg["id"])
@@ -518,12 +520,21 @@ class Prism:
         self.rules = read_rules(p, warn=log)
         return p
 
-    def payload(self, notice=None):
-        starter = None
+    def starter_rules(self):
+        """starter.csv for the editor's "Starter" button, read again only when the file changes."""
         try:
-            starter = read_rules(STARTER) if STARTER.exists() else None
-        except (ValueError, OSError):
-            pass
+            mtime = STARTER.stat().st_mtime
+        except OSError:
+            return None
+        if getattr(self, "_starter", (None, None))[0] != mtime:
+            try:
+                self._starter = (mtime, read_rules(STARTER))
+            except (ValueError, OSError):
+                self._starter = (mtime, None)
+        return self._starter[1]
+
+    def payload(self, notice=None):
+        starter = self.starter_rules()
         boot = {"rules": self.merged_rules(), "starter": starter, "lookup": bool(self.lookups), "enabled": self.enabled, "ui": not self.args.no_ui,
                 "contextChars": self.args.context, "copy": not self.args.no_copy, "match": not self.args.no_match, "saveTo": self.save_target().name, "notice": notice}
         return f"globalThis.__PRISM_BOOT__ = {json.dumps(boot)};\n{self.engine}"
@@ -609,7 +620,8 @@ class Prism:
             return
         rule = make_pin_rule(text, chosen)
         existing = self.added + (json.loads(self.rules)["rules"] if self.rules else [])
-        if any(r.get("pattern") == rule["pattern"] for r in existing):
+        # A switched-off rule with the same pattern highlights nothing, so it doesn't count as pinned
+        if any(r.get("pattern") == rule["pattern"] and r.get("on", True) is not False for r in existing):
             await self._reply_pin(sid, cid, req_id, False, "Already pinned")
             await self.tell(sid, cid, "Already has a rule")
             return
@@ -911,7 +923,7 @@ HELP = """commands:
   quit           remove Prism from every page and exit (closes the browser if Prism launched it)"""
 
 
-async def ws_url(target, quiet=False):
+async def ws_url(target):
     """Browser WebSocket URL for a port, an http://host:port, or a ws:// URL. None if nothing answers."""
     if target.startswith("ws"):
         u = urlparse(target)
@@ -1045,7 +1057,7 @@ async def main():
         if args.port is None and IS_WIN:
             args.port = DEFAULT_PORT  # Python can't hand the browser a pipe on Windows, so it always uses a port
         if args.port is not None:
-            if args.port and await ws_url(str(args.port), quiet=True):
+            if args.port and await ws_url(str(args.port)):
                 sys.exit(f"Port {args.port} already has a browser debugging on it. Use --attach {args.port} instead"
                          f"{'' if args.port != DEFAULT_PORT else ' (or just --attach)'}, or --port 0 for any free port.")
             # Chromium binds the port to 127.0.0.1 only. With port 0 it picks a free port and writes it to
@@ -1073,7 +1085,7 @@ async def main():
                 except (OSError, ValueError):
                     pass
                 if args.port:
-                    ws = await ws_url(str(args.port), quiet=True)
+                    ws = await ws_url(str(args.port))
                     if ws:
                         break
             if not ws:
@@ -1156,12 +1168,13 @@ async def main():
                 elif cmd in ("on", "off"):
                     await prism.set_enabled(cmd == "on")
                 elif cmd == "reload":
-                    prism.load_rules_file()
+                    loaded = prism.load_rules_file()
                     if prism.lookups.specs:
                         had = bool(prism.lookups)
                         prism.load_lookups()
                         await prism.sync_lookups(reregister=(had != bool(prism.lookups)))
-                    await prism.push_rules()
+                    if loaded is not False:  # no --rules: nothing new to send the tabs
+                        await prism.push_rules()
                 elif cmd in ("rules", "starter") and (rest or cmd == "starter"):
                     before = (args.rules, prism.rules_src, prism.rules_mtime)
                     args.rules = str(STARTER) if cmd == "starter" else rest.strip().strip('"\'')

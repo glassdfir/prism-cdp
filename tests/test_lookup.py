@@ -1,6 +1,7 @@
 import asyncio
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -272,6 +273,86 @@ class TestPinSafety(unittest.TestCase):
         })))
         self.assertEqual(prism.added, [])
         self.assertTrue(any("Lookup changed" in p["expression"] for _, p, _ in sent))
+
+
+class TestReviewThree(unittest.TestCase):
+    """Second review of 2026-11-28."""
+
+    def write(self, d, name, text):
+        p = Path(d) / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_name_column_named_in_keys_is_indexed(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = lookup.LookupTable(self.write(d, "names.csv", "# keys: name\nname,desc\nWKS-01,Finance laptop\n"))
+            self.assertEqual(t.count, 1)
+            hit = t.query(["WKS-01"])
+            self.assertIsNotNone(hit)
+            self.assertEqual(hit["name"], "WKS-01")
+
+    def test_malformed_bracket_urls_do_not_raise(self):
+        bad = "http://evil[.com/a"
+        self.assertIsNone(lookup.extract_ip(bad))
+        self.assertIsNone(lookup.extract_domain(bad))
+        self.assertEqual(lookup.extract_host_candidates(bad), [])
+        eng = lookup.LookupEngine([str(ROOT / "examples" / n) for n in ("subnets.csv", "assets.csv", "domains.csv")])
+        eng.load()
+        self.assertEqual(eng.lookup(bad), [])
+
+    def test_mid_file_comment_with_commas_is_a_note(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = lookup.LookupTable(self.write(d, "hosts.csv",
+                "hostname,desc\nwks-01,box\n# Finance, HR hosts\nfin-01,fin\n## Lab, test\nlab-01,lab\n"))
+            self.assertEqual(t.count, 3)
+            self.assertIsNone(t.query(["# Finance"]))
+            # still data: a color-first row has no space after the #
+            t = lookup.LookupTable(self.write(d, "colors.csv", "color,cidr,name\n#ef5b5b,10.0.1.0/24,Finance VLAN\n"))
+            self.assertEqual(t.count, 1)
+
+    def test_url_prefix_covers_query_and_fragment(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = lookup.LookupTable(self.write(d, "urls.csv", "url_prefix,name\nhttps://x.example/login,Login page\n"))
+            for url in ("https://x.example/login?id=1", "https://x.example/login#top", "https://x.example/login/next"):
+                self.assertIsNotNone(t.query([url]), url)
+            self.assertIsNone(t.query(["https://x.example/loginpage"]))
+
+    def test_pin_rule_host_in_url_and_unicode_flag(self):
+        res = {"kind": "host", "matchedValue": "http://WKS-01.corp.local/share", "name": "Finance laptop"}
+        rule = lookup.make_pin_rule("http://WKS-01.corp.local/share", res)
+        rx = re.compile(rule["pattern"], re.I)
+        self.assertIsNotNone(rx.search("\\\\wks-01.corp.local\\c$"))  # the host anywhere, not only in that URL
+        self.assertNotIn("share", rule["pattern"])
+        patterns = [rule["pattern"],
+                    lookup.make_pin_rule("WKS-01", {"kind": "host", "matchedValue": "WKS-01"})["pattern"],
+                    lookup.make_pin_rule("C:\\Users\\Public Docs", {"kind": "prefix", "matchedValue": "C:\\Users\\Public Docs"})["pattern"],
+                    lookup.make_pin_rule("evil-cdn.example", {"kind": "domain", "matchedValue": "evil-cdn.example"})["pattern"]]
+        self.assertFalse(any("\\-" in p or "\\ " in p for p in patterns), patterns)
+        node = shutil.which("node")
+        if node:
+            js = "for (const p of %s) new RegExp(p, 'u');" % json.dumps(patterns)
+            r = subprocess.run([node, "-e", js], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_switched_off_rule_does_not_block_a_pin(self):
+        sent = []
+
+        class FakeCDP:
+            async def send(self, method, params=None, session=None, timeout=20):
+                sent.append((method, params, session))
+                return {"result": {"value": True}, "identifier": "sc1"}
+
+        args = SimpleNamespace(off=False, verbose=False, rules=None, no_ui=False, context=0, no_copy=False,
+                               no_match=False, lookup=[str(ROOT / "examples" / "subnets.csv")])
+        prism = prism_cdp.Prism(FakeCDP(), args)
+        prism.load_lookups(quiet=True)
+        prism.contexts[("s1", 1)] = "f1"
+        res = prism.lookups.lookup("10.0.1.21", rule_name="IPv4")[0]
+        off = dict(lookup.make_pin_rule("10.0.1.21", res), on=False)
+        prism.rules = prism_cdp.normalize([off])
+        asyncio.run(prism.pin_from_page("s1", 1, json.dumps({"reqId": 1, "match": "10.0.1.21", "rule": "IPv4",
+            "result": {k: res[k] for k in ("source", "matchedKey", "name")}})))
+        self.assertEqual(len(prism.added), 1)
 
 
 class TestEngineJS(unittest.TestCase):

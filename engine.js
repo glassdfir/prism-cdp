@@ -123,28 +123,35 @@ globalThis.__PRISM_READY__ = (async () => {
 
   // ---------- Watching the page ----------
   const pending = new Set();
-  let flushT = 0;
+  let flushT = 0, removed = false;
   const mo = new MutationObserver((muts) => {
     if (!on) return;
     for (const m of muts) {
       if (m.target.closest?.('[data-prism-tip]') || m.target.parentElement?.closest?.('[data-prism-tip]')) continue;
       if (m.type === 'characterData') pending.add(m.target);
-      else m.addedNodes.forEach((n) => pending.add(n));
+      else { m.addedNodes.forEach((n) => pending.add(n)); if (m.removedNodes.length) removed = true; }
     }
-    if (pending.size && !flushT) flushT = setTimeout(flush, 120);
+    if ((pending.size || removed) && !flushT) flushT = setTimeout(flush, 120);
   });
-  // Work through new content in slices of about 30 ms, so a big batch (scrolling back through a long channel) never stalls the page
-  let queue = [];
+  // Work through new content in slices of about 30 ms, so a big batch (scrolling back through a long channel) never stalls the page.
+  // queue is a stack (pop, and children pushed in reverse), so it stays in document order without shift()/unshift(),
+  // which copy the whole array each time
+  const queue = [];
   function flush() {
     flushT = 0;
     if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, sheet];
-    for (const node of hits.keys()) if (!node.isConnected) forget(node);
-    queue.push(...pending); pending.clear();
+    // Only walk every highlighted node when something was actually removed
+    if (removed) { removed = false; for (const node of hits.keys()) if (!node.isConnected) forget(node); }
+    if (pending.size) { const add = [...pending]; pending.clear(); for (let i = add.length - 1; i >= 0; i--) queue.push(add[i]); }
     const t0 = performance.now();
     while (queue.length && performance.now() - t0 < 30) {
-      const n = queue.shift();
+      const n = queue.pop();
       if (!n.isConnected) continue;
-      if (n.nodeType === 1 && n.childNodes.length > 50) { queue.unshift(...n.childNodes); continue; } // split big containers
+      if (n.nodeType === 1 && n.childNodes.length > 50) { // split big containers
+        const kids = n.childNodes;
+        for (let i = kids.length - 1; i >= 0; i--) queue.push(kids[i]);
+        continue;
+      }
       scan(n);
     }
     if (queue.length) flushT = setTimeout(flush, 0);
@@ -284,7 +291,11 @@ globalThis.__PRISM_READY__ = (async () => {
     // the entry (and its Pin rule button) underneath
     const byId = new Map(rules.map((r) => [r.id, r]));
     const onCard = card._data.list.map((h) => byId.get(h.rid)).filter(Boolean);
-    const pinnedHere = (res) => onCard.some((r) => r.name === res.name && (!res.color || r.color === res.color));
+    // Only when that rule already says everything the entry would: a rule pinned before the lookup file gained
+    // a description or a column would otherwise hide the new information
+    const pinnedHere = (res) => onCard.some((r) => r.name === res.name && (!res.color || r.color === res.color)
+      && (!res.desc || (r.desc || '').includes(res.desc))
+      && Object.entries(res.extra || {}).every(([k, v]) => !v || (r.extra || {})[k] === String(v)));
     const store = card._enrich || (card._enrich = []);
     const items = [];
     for (const res of results) {
@@ -483,6 +494,7 @@ globalThis.__PRISM_READY__ = (async () => {
       for (const r of list) {
         if (dead || mine !== loadSeq) return;
         try { new RegExp(r.pattern, r.flags); } catch (e) { r.paused = 'invalid: ' + e.message; continue; }
+        if (!r.on) continue; // switched off: switching it on in the editor runs useRules, and this check, again
         if (workerBlocked) { fallback(r); continue; }
         if (!runner) {
           try { runner = makeCheckWorker(); }
@@ -531,7 +543,7 @@ globalThis.__PRISM_READY__ = (async () => {
     flush();
   }
   function stop() {
-    on = false; mo.disconnect(); pending.clear(); queue = []; clearTimeout(flushT); flushT = 0; hide();
+    on = false; mo.disconnect(); pending.clear(); queue.length = 0; removed = false; clearTimeout(flushT); flushT = 0; hide();
     for (const node of [...hits.keys()]) forget(node);
     report();
   }
