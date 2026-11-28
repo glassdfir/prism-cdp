@@ -1,0 +1,5 @@
+# Example domain suffix lookup: subdomains match the most specific entry
+domain,name,color,desc,category
+example.com,Documentation domain,#94a3b8,RFC 2606 example domain,benign
+files.example,Staging drop host,#ef5b5b,Suspicious file hosting domain from Case 01,watchlist
+microsoft.com,Microsoft,#3ecf8e,Corporate cloud services,known-good

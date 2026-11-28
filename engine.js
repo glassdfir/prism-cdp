@@ -9,7 +9,7 @@
  * - Makes no network requests and saves nothing. Rules come from the controller and live in memory only.
  *
  * globalThis.__PRISM_BOOT__ (set by the controller just before this file):
- *   { rules, starter, enabled, ui, enhance (a lookup is loaded), copy (false = no copy buttons), match (false = no matched text), contextChars (0 = no context on the hover card) }  rules and starter are .prism.json text the controller built from files
+ *   { rules, starter, enabled, ui, lookup (lookup tables are loaded), copy (false = no copy buttons), match (false = no matched text), contextChars (0 = no context on the hover card) }  rules and starter are .prism.json text the controller built from files
  * Source: https://jon.glass/prism/ · MIT © 2026 Jon Glass
  */
 // The run's promise, so the controller can wait for rules to be checked and running before it reports back
@@ -22,10 +22,11 @@ globalThis.__PRISM_READY__ = (async () => {
   const CONTEXT_CHARS = Math.max(0, Number(BOOT.contextChars) || 0);
   const COPY = BOOT.copy !== false;  // the hover card's copy buttons; --no-copy turns them off
   const SHOW_MATCH = BOOT.match !== false;  // the matched text on the hover card; --no-match turns it off
-  // Enhance: when the controller has a --lookup file, hits that are IP addresses get a button that asks it to
-  // look the address up and add a rule for it (name, color and notes from the network it belongs to)
-  const canEnhance = () => BOOT.enhance === true && typeof globalThis.__prismEnhance === 'function';
-  const looksLikeIp = (t) => /^\[?(?:\d{1,3}(?:\.|\[\.\])){3}\d{1,3}\]?$/.test(t.trim()) || /^\[?(?=[0-9a-f:.]*::|(?:[0-9a-f]{1,4}:){7})[0-9a-f:.]+\]?$/i.test(t.trim());  // IPv6 needs :: or all 8 groups
+  // Lookups: when the controller has --lookup tables loaded, hovering a hit enriches the card from local tables,
+  // and each lookup match gets a Pin rule button to highlight that indicator across every tab.
+  let lookupOn = BOOT.lookup === true;
+  const canLookup = () => lookupOn && typeof globalThis.__prismLookup === 'function';
+  const canPin = () => typeof globalThis.__prismPin === 'function';
   // Web pages and local files only: leave edge://, about:, devtools and extension pages alone
   if (!/^(https?|file):$/.test(location.protocol)) return;
   let TOP = true; try { TOP = window.top === window; } catch (e) { TOP = false; }
@@ -235,13 +236,25 @@ globalThis.__PRISM_READY__ = (async () => {
       border: 1px solid #2a3546; border-radius: 6px; padding: 6px 8px; max-height: 160px; overflow: auto; color: #8b97a8; }
     .ctx mark { color: #e6ebf2; border-radius: 2px; }
     .act { display: flex; gap: 6px; margin-top: 8px; align-items: center; }
+    .enrich:empty { display: none; }
+    .enrich { margin-top: 6px; padding-top: 6px; border-top: 1px dashed #2a3546; display: flex; flex-direction: column; gap: 5px; }
+    .enr { background: #0e131b; border: 1px solid #2a3546; border-radius: 6px; padding: 6px 8px; }
+    .enr-head { display: flex; align-items: center; gap: 6px; }
+    .enr-src { font-size: 10.5px; color: #8b97a8; background: #1a2332; border: 1px solid #2a3546; border-radius: 4px; padding: 0 5px; flex: none; }
+    .enr-key { font-size: 11px; color: #8b97a8; margin-top: 2px; word-break: break-all; }
+    .enr-act { display: flex; align-items: center; gap: 6px; margin-top: 5px; }
     button { font: inherit; font-size: 12px; color: #e6ebf2; background: #212b3b; border: 1px solid #2a3546; border-radius: 6px; padding: 2px 8px; cursor: pointer; }
-    button:hover { border-color: #364357; }
+    button:hover:not(:disabled) { border-color: #364357; }
+    button:disabled { opacity: .6; cursor: default; }
     .brand { margin-left: auto; font-size: 11px; color: #8b97a8; }
   </style><div class="card" part="card"></div>`);
   const card = shadow.querySelector('.card');
   mount(host);
   let shown = null, hideT = 0, overCard = false;
+  const lookupCache = new Map();       // cacheKey -> [result, ...]
+  const pendingLookups = new Map();    // reqId -> { cacheKey, hitIndex, node, match, rule, groups }
+  const pendingPins = new Map();       // reqId -> button element
+  let lookupSeq = 0;
 
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
   function context(node, h) {
@@ -261,13 +274,49 @@ globalThis.__PRISM_READY__ = (async () => {
   }
   // A rule's notes plus its extra CSV columns (severity, ticket ...), as the hover card shows them
   const notes = (r) => [r.desc, ...Object.entries(r.extra || {}).filter(([, v]) => v).map(([k, v]) => `${k}: ${v}`)].filter(Boolean).join('\n');
+  function applyBg(root) { root.querySelectorAll('[data-bg]').forEach((e) => { e.style.background = e.dataset.bg; }); }
+  function renderEnrichment(hitIndex, match, ruleName, groups, results) {
+    if (!results || !results.length || !card._data) return;
+    const box = card.querySelector(`.enrich[data-enrich="${hitIndex}"]`);
+    if (!box) return;
+    const seen = card._enrichSeen || (card._enrichSeen = new Set());
+    const store = card._enrich || (card._enrich = []);
+    const items = [];
+    for (const res of results) {
+      const sig = `${res.source}\0${res.matchedKey}\0${res.name}`;
+      if (seen.has(sig)) continue;
+      seen.add(sig);
+      const idx = store.length;
+      store.push({ match, rule: ruleName, groups, result: res });
+      const keyHint = res.matchedKey && res.matchedKey.toLowerCase() !== match.trim().toLowerCase()
+        ? `<div class="enr-key mono">${esc(res.matchedKey)}</div>` : '';
+      const info = notes(res);
+      items.push(`<div class="enr">
+        <div class="enr-head">${res.color ? `<span class="chip" data-bg="${esc(res.color)}"></span>` : ''}<b>${esc(res.name)}</b><span class="enr-src">${esc(res.source)}</span></div>
+        ${keyHint}${info ? `<div class="desc">${esc(info)}</div>` : ''}
+        ${canPin() ? `<div class="enr-act"><button data-pin="${idx}" title="Add a rule for this indicator across every tab">Pin rule</button></div>` : ''}
+      </div>`);
+    }
+    if (!items.length) return;
+    setHTML(box, items.join(''));
+    applyBg(box);
+  }
+  function requestLookup(hitIndex, node, match, ruleName, groups) {
+    const cacheKey = `${ruleName}\0${match}${groups ? '\0' + JSON.stringify(groups) : ''}`;
+    if (lookupCache.has(cacheKey)) {
+      renderEnrichment(hitIndex, match, ruleName, groups, lookupCache.get(cacheKey));
+      return;
+    }
+    const reqId = ++lookupSeq;
+    pendingLookups.set(reqId, { cacheKey, hitIndex, node, match, rule: ruleName, groups });
+    if (pendingLookups.size > 64) pendingLookups.delete(pendingLookups.keys().next().value);
+    globalThis.__prismLookup(JSON.stringify({ reqId, match, rule: ruleName, groups }));
+  }
   function render(node, list) {
     const byId = new Map(rules.map((r) => [r.id, r]));
     list = list.slice().sort((x, y) => byId.get(y.rid).prio - byId.get(x.rid).prio).slice(0, 4);
-    let enhOffered = false;  // one Enhance button per card: the overlapping entries share the same address
     setHTML(card, list.map((h, i) => {
       const r = byId.get(h.rid), cx = ctxChars > 0 ? context(node, h) : null, [R, G, B] = rgb(r.color);
-      const enh = !enhOffered && canEnhance() && looksLikeIp(node.data.slice(h.s, h.e)) && (enhOffered = true);
       let groups = '';
       if (h.g) {
         const rows = [], named = h.g.n ? Object.entries(h.g.n).filter(([, v]) => v != null) : [], vals = named.map(([, v]) => v);
@@ -280,11 +329,20 @@ globalThis.__PRISM_READY__ = (async () => {
         ${notes(r) ? `<div class="desc">${esc(notes(r))}</div>` : ''}
         ${SHOW_MATCH ? `<div class="val mono">${esc(node.data.slice(h.s, h.e))}</div>` : ''}${groups}
         ${cx ? `<div class="ctx mono">${esc(cx.before)}<mark data-bg="rgba(${R},${G},${B},.4)">${esc(cx.match)}</mark>${esc(cx.after)}</div>` : ''}
-        ${COPY || enh ? `<div class="act">${COPY ? `<button data-copy="val">Copy match</button>${cx ? '<button data-copy="ctx">Copy context</button>' : ''}` : ''}${enh ? '<button data-enhance="1" title="Look this address up and add a rule for it">Enhance</button>' : ''}${i === 0 ? '<span class="brand">Prism</span>' : ''}</div>` : ''}
+        <div class="enrich" data-enrich="${i}"></div>
+        ${COPY ? `<div class="act"><button data-copy="val">Copy match</button>${cx ? '<button data-copy="ctx">Copy context</button>' : ''}${i === 0 ? '<span class="brand">Prism</span>' : ''}</div>` : ''}
       </div>`;
     }).join(''));
-    card.querySelectorAll('[data-bg]').forEach((e) => { e.style.background = e.dataset.bg; }); // CSSOM: allowed under a strict CSP
+    applyBg(card); // CSSOM: allowed under a strict CSP
     card._data = { node, list };
+    card._enrich = [];
+    card._enrichSeen = new Set();
+    if (canLookup()) {
+      list.forEach((h, i) => {
+        const r = byId.get(h.rid);
+        requestLookup(i, node, node.data.slice(h.s, h.e), r.name, h.g);
+      });
+    }
   }
   function place(range) {
     const r = range.getBoundingClientRect();
@@ -297,13 +355,17 @@ globalThis.__PRISM_READY__ = (async () => {
   function hide() { host.style.display = 'none'; shown = null; }
   shadow.addEventListener('click', async (e) => {
     const b = e.target.closest('button'); if (!b || !card._data) return;
-    const { node, list } = card._data, h = list[+b.closest('.hit').dataset.i];
-    if (b.dataset.enhance) {
-      if (!canEnhance()) return;
-      b.disabled = true; b.textContent = 'Looking up…';
-      globalThis.__prismEnhance(JSON.stringify({ match: node.data.slice(h.s, h.e) }));  // the controller answers with a notice
+    if (b.dataset.pin != null) {
+      if (!canPin()) return;
+      const item = (card._enrich || [])[+b.dataset.pin];
+      if (!item) return;
+      const reqId = ++lookupSeq;
+      pendingPins.set(reqId, b);
+      b.disabled = true; b.textContent = 'Pinning…';
+      globalThis.__prismPin(JSON.stringify({ reqId, match: item.match, rule: item.rule, groups: item.groups, result: item.result }));
       return;
     }
+    const { node, list } = card._data, h = list[+b.closest('.hit').dataset.i];
     const cx = b.dataset.copy === 'ctx' ? context(node, h) : null;
     const text = !cx ? node.data.slice(h.s, h.e) : cx.before.replace(/^…/, '') + cx.match + cx.after.replace(/…$/, '');
     try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; } catch (err) { b.textContent = 'Copy blocked'; }
@@ -397,21 +459,48 @@ globalThis.__PRISM_READY__ = (async () => {
     }
     return false;
   }
-  function check(r) {
-    try { new RegExp(r.pattern, r.flags); } catch (e) { r.paused = 'invalid: ' + e.message; return Promise.resolve(); }
-    if (workerBlocked) { if (stallsHere(r.pattern, r.flags)) r.paused = 'paused: stalls on some text (tested on this page)'; return Promise.resolve(); }
-    return new Promise((resolve) => {
-      let w, url;
-      // Revoked once the worker has finished, so blobs don't pile up for the life of the tab
-      const free = () => { try { w && w.terminate(); } catch (e) {} if (url) { URL.revokeObjectURL(url); url = null; } };
-      try { url = URL.createObjectURL(new Blob([CHECK_SRC], { type: 'text/javascript' })); w = new Worker(url); }
-      catch (e) { free(); workerBlocked = true; console.warn('[Prism] Background workers are blocked here, so patterns are tested on the page instead.'); return check(r).then(resolve); }
-      const done = (slow) => { clearTimeout(t); free(); if (slow) r.paused = 'paused: stalls on some text'; resolve(); };
-      const t = setTimeout(() => done(true), 1500);
-      w.onmessage = () => done(false);
-      w.onerror = (e) => { e.preventDefault(); clearTimeout(t); free(); workerBlocked = true; console.warn('[Prism] Background workers are blocked here, so patterns are tested on the page instead.'); check(r).then(resolve); };
-      w.postMessage({ p: r.pattern, f: r.flags });
-    });
+  function makeCheckWorker() {
+    const url = URL.createObjectURL(new Blob([CHECK_SRC], { type: 'text/javascript' }));
+    let w;
+    try { w = new Worker(url); } catch (e) { URL.revokeObjectURL(url); throw e; }
+    return { w, free() { try { w.terminate(); } catch (e) {} URL.revokeObjectURL(url); } };
+  }
+  async function checkAll(list, mine) {
+    let runner = null;
+    const drop = () => { if (runner) { runner.free(); runner = null; } };
+    const fallback = (r) => { if (stallsHere(r.pattern, r.flags)) r.paused = 'paused: stalls on some text (tested on this page)'; };
+    const blockWorkers = () => {
+      if (!workerBlocked) console.warn('[Prism] Background workers are blocked here, so patterns are tested on the page instead.');
+      workerBlocked = true;
+      drop();
+    };
+    try {
+      for (const r of list) {
+        if (dead || mine !== loadSeq) return;
+        try { new RegExp(r.pattern, r.flags); } catch (e) { r.paused = 'invalid: ' + e.message; continue; }
+        if (workerBlocked) { fallback(r); continue; }
+        if (!runner) {
+          try { runner = makeCheckWorker(); }
+          catch (e) { blockWorkers(); fallback(r); continue; }
+        }
+        const outcome = await new Promise((resolve) => {
+          const t = setTimeout(() => resolve('slow'), 1500);
+          runner.w.onmessage = () => { clearTimeout(t); resolve('ok'); };
+          runner.w.onerror = (e) => { e.preventDefault(); clearTimeout(t); resolve('blocked'); };
+          runner.w.postMessage({ p: r.pattern, f: r.flags });
+        });
+        if (dead || mine !== loadSeq) return;
+        if (outcome === 'slow') {
+          r.paused = 'paused: stalls on some text';
+          drop();
+        } else if (outcome === 'blocked') {
+          blockWorkers();
+          fallback(r);
+        }
+      }
+    } finally {
+      drop();
+    }
   }
   let setName = '', all = [];
   // Re-running Prism (a rules reload) stops this engine while it may be awaiting a check above; without these,
@@ -419,7 +508,8 @@ globalThis.__PRISM_READY__ = (async () => {
   let dead = false, loadSeq = 0;
   async function useRules(found) {
     const mine = ++loadSeq;
-    for (const r of found.rules) { await check(r); if (dead || mine !== loadSeq) return; }
+    await checkAll(found.rules, mine);
+    if (dead || mine !== loadSeq) return;
     all = found.rules; setName = found.name;
     stop();
     compile(all);
@@ -501,10 +591,6 @@ globalThis.__PRISM_READY__ = (async () => {
     $p('tog').textContent = on ? 'Off' : 'On';
   }
   function notice(text, bad) {
-    for (const b of card.querySelectorAll('button[data-enhance][disabled]')) {
-      b.textContent = text;
-      setTimeout(() => { b.disabled = false; b.textContent = 'Enhance'; }, 2500);
-    }
     clearTimeout(noticeT);
     const el = $p('n'); el.textContent = text; el.className = 'n ' + (bad ? 'bad' : 'ok');
     if (bad) { $p('sum').textContent = text; $p('save').textContent = canSave() ? 'Save' : 'Apply'; validate(); }
@@ -625,6 +711,7 @@ globalThis.__PRISM_READY__ = (async () => {
     stop() {
       dead = true;
       stop();
+      lookupCache.clear(); pendingLookups.clear(); pendingPins.clear();
       for (const r of rules) CSS.highlights.delete('prism-' + r.id);
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== sheet);
       removeEventListener('mousemove', onMove, { capture: true });
@@ -640,11 +727,35 @@ globalThis.__PRISM_READY__ = (async () => {
     off() { stop(); panelCount(total); },
     status() { return { url: location.href, top: TOP, on, rules: rules.length, paused: all.filter((r) => r.paused).map((r) => `${r.name} (${r.paused})`), hits: total }; },
     notice,
+    _lookupResult(reqId, results) {
+      const req = pendingLookups.get(reqId);
+      if (!req) return;
+      pendingLookups.delete(reqId);
+      if (lookupCache.size >= 500) lookupCache.delete(lookupCache.keys().next().value);
+      lookupCache.set(req.cacheKey, results || []);
+      if (shown && card._data && card._data.node === req.node && results && results.length) {
+        renderEnrichment(req.hitIndex, req.match, req.rule, req.groups, results);
+        if (card._data.list[0]) place(card._data.list[0].range);
+      }
+    },
+    _pinResult(reqId, ok, msg) {
+      const btn = pendingPins.get(reqId);
+      pendingPins.delete(reqId);
+      if (btn) {
+        btn.textContent = msg || (ok ? 'Pinned' : 'Not pinned');
+        btn.disabled = true;
+      }
+    },
+    _setLookup(enabled) {
+      lookupOn = !!enabled;
+      lookupCache.clear();
+      pendingLookups.clear();
+    },
     get hits() { return total; },
   };
   if (BOOT.rules) {
-    try { await window.prismHL.load(BOOT.rules); if (BOOT.enabled === false) window.prismHL.off(); }
+    try { await window.prismHL.load(BOOT.rules); if (!dead && BOOT.enabled === false) window.prismHL.off(); }
     catch (e) { console.warn('[Prism] Rules from the controller:', e.message); }
   } else panelCount(0);
-  if (BOOT.notice && SHOW_UI) notice(BOOT.notice);
+  if (!dead && BOOT.notice && SHOW_UI) notice(BOOT.notice);
 })().catch((e) => console.warn('[Prism] Could not start on this page: ' + (e && e.message || e)));

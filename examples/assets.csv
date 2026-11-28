@@ -1,0 +1,6 @@
+# Example multi-column asset inventory: hovering either hostname, ip or user matches the same row
+hostname,ip,user,name,color,desc,owner,criticality
+WKS-01,10.0.1.21,vpenn,Virginia Penn's laptop,#ef5b5b,Finance workstation; isolated by SOC at 16:05,Finance,high
+FILE-01,10.0.0.40,,Corporate file server,#f2a93b,Primary SMB shares,IT,high
+DC-01,10.0.0.10,,Primary Domain Controller,#a78bfa,Tier 0 Active Directory controller,Identity,critical
+MAIL-01,10.0.0.25,,Mail relay,#22d3ee,Internal SMTP gateway,IT,medium

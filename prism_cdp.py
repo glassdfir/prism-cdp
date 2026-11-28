@@ -26,11 +26,11 @@ import asyncio
 import base64
 import csv
 import glob
-import ipaddress
+import io
 import json
 import os
-import shutil
 import re
+import shutil
 import signal
 import struct
 import subprocess
@@ -39,20 +39,24 @@ import threading
 import time
 import urllib.request
 import zlib
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
 
 IS_WIN = os.name == "nt"
 if not IS_WIN:
     import fcntl  # pipe mode only
-from collections import defaultdict
-from pathlib import Path
-from urllib.parse import urlparse
+
+from lookup import LookupEngine, make_pin_rule
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE / "engine.js"
 STARTER = HERE / "starter.csv"
 WORLD = "prism"
-SAVE_BINDING = "__prismSave"  # exposed only in Prism's isolated world: page scripts can't call it
-ENHANCE_BINDING = "__prismEnhance"  # likewise: the hover card's Enhance button asks for a lookup
+SAVE_BINDING = "__prismSave"      # exposed only in Prism's isolated world: page scripts can't call it
+LOOKUP_BINDING = "__prismLookup"  # hover card asks Python to enrich a hit from local lookup tables
+PIN_BINDING = "__prismPin"        # hover card asks Python to pin a lookup match as a session rule
 def browser_paths(kind):
     """Where Edge or Chrome usually lives on this OS: stable first, then the preview channels."""
     if IS_WIN:
@@ -196,46 +200,6 @@ def read_rules(path, warn=None):
     return normalize(json.loads(text), stem)
 
 
-LOOKUP_COLUMNS = {"cidr": "cidr", "subnet": "cidr", "network": "cidr", "range": "cidr", "name": "name",
-                  "title": "name", "color": "color", "colour": "color", "style": "style", "desc": "desc",
-                  "description": "desc"}
-
-
-def read_lookup(path, warn=None):
-    """Networks for the Enhance button, from a CSV/TSV: a header row with a cidr column (10.0.1.0/24, a bare
-    address, or an IPv6 network), then name, color, style, desc and any extra columns, which go on the hover card."""
-    p = Path(os.path.expanduser(path))
-    out = []
-    with open(p, newline="", encoding="utf-8-sig") as f:
-        reader = csv.reader(f, delimiter="\t" if p.suffix.lower() == ".tsv" else ",")
-        header = None
-        for row in reader:
-            if not any(c.strip() for c in row) or row[0].lstrip().startswith("#"):
-                continue
-            if header is None:
-                header = [h.strip() for h in row]
-                if "cidr" not in [LOOKUP_COLUMNS.get(h.lower()) for h in header]:
-                    raise ValueError(f"line {reader.line_num}: the first row must be a header with a cidr column "
-                                     f"(cidr,name,color,desc). Found: {', '.join(header)}")
-                continue
-            e, extra = {}, {}
-            for h, v in zip(header, row):
-                key = LOOKUP_COLUMNS.get(h.lower())
-                if key and key not in e:
-                    e[key] = v.strip()
-                elif h and v.strip():
-                    extra[h] = v.strip()
-            try:
-                net = ipaddress.ip_network(e.get("cidr", ""), strict=False)
-            except ValueError:
-                if warn:
-                    warn(f"{p.name} line {reader.line_num}: {e.get('cidr')!r} isn't a network; skipped")
-                continue
-            out.append({"net": net, "name": e.get("name") or str(net), "color": e.get("color", ""),
-                        "style": e.get("style", ""), "desc": e.get("desc", ""), "extra": extra})
-    return out
-
-
 def write_atomic(path, text):
     """Write the whole file or nothing: a half-written rules file would break every tab on the next reload."""
     path = Path(path)
@@ -247,7 +211,6 @@ def write_atomic(path, text):
 
 def rules_to_prism_json(data):
     """Rules as Prism's web app saves them, so the file still opens there."""
-    from datetime import datetime, timezone
     rules = []
     for r in data["rules"]:
         out = {"name": r["name"], "pattern": r["pattern"], "flags": r["flags"], "color": r.get("color", ""),
@@ -263,7 +226,6 @@ def rules_to_prism_json(data):
 def rules_to_csv(data, original):
     """Rules as CSV, keeping the original file's comment lines, column names and column order. Columns are added
     only when a rule needs one (a color, a style, a rule switched off ...)."""
-    import io
     delim = "\t" if Path(original).suffix.lower() == ".tsv" else ","
     comments, header = [], None
     try:
@@ -534,8 +496,8 @@ class Prism:
         self.rules = None
         self.rules_mtime = None
         self.rules_src = None  # the file the rules came from (a folder or pattern resolves to its newest match)
-        self.added = []  # rules the Enhance button added this session: on top of the file's rules, until saved
-        self.lookup, self.lookup_mtime = [], None
+        self.added = []  # rules pinned from lookups this session: on top of the file's rules, until saved
+        self.lookups = LookupEngine(args.lookup)
         self.verbose = args.verbose
 
     # rules ----------------------------------------------------------------
@@ -562,12 +524,12 @@ class Prism:
             starter = read_rules(STARTER) if STARTER.exists() else None
         except (ValueError, OSError):
             pass
-        boot = {"rules": self.merged_rules(), "starter": starter, "enhance": bool(self.lookup), "enabled": self.enabled, "ui": not self.args.no_ui,
+        boot = {"rules": self.merged_rules(), "starter": starter, "lookup": bool(self.lookups), "enabled": self.enabled, "ui": not self.args.no_ui,
                 "contextChars": self.args.context, "copy": not self.args.no_copy, "match": not self.args.no_match, "saveTo": self.save_target().name, "notice": notice}
         return f"globalThis.__PRISM_BOOT__ = {json.dumps(boot)};\n{self.engine}"
 
     def merged_rules(self):
-        """The rules every tab gets: what Enhance added this session, first (so it wins where it overlaps), then the
+        """The rules every tab gets: what lookups pinned this session, first (so it wins where it overlaps), then the
         rules file's."""
         if not self.added:
             return self.rules
@@ -575,36 +537,17 @@ class Prism:
         data["rules"] = self.added + data["rules"]
         return json.dumps(data)
 
-    # Enhance: look a hit up and add a rule for it ------------------------------
-    def load_lookup(self, quiet=False):
-        if not self.args.lookup:
+    # Lookups: enrich hovered hits and pin results as rules --------------------
+    def load_lookups(self, quiet=False):
+        if not self.lookups.specs:
+            self.lookups.tables = []
             return
-        p = Path(os.path.expanduser(self.args.lookup))
-        self.lookup_mtime = p.stat().st_mtime
-        self.lookup = read_lookup(p, warn=log)
+        tables = self.lookups.load(warn=log)
         if not quiet:
-            log(f"lookup: {len(self.lookup)} network{'s' if len(self.lookup) != 1 else ''} from {p}")
-
-    def lookup_indicator(self, text):
-        """A rule for this hit, from the most specific lookup network it falls in, or None."""
-        raw = text.strip().strip("[]")
-        try:
-            ip = ipaddress.ip_address(raw.replace("[.]", ".").replace("[:]", ":").split("%")[0])
-        except ValueError:
-            return None
-        hits = [e for e in self.lookup if ip.version == e["net"].version and ip in e["net"]]
-        if not hits:
-            return None
-        e = max(hits, key=lambda x: x["net"].prefixlen)  # a /24 inside a /16 is the better answer
-        # Don't match inside a longer address. For IPv4 a colon next to it is fine (10.0.1.21:443, src:10.0.1.21);
-        # for IPv6 a colon would mean the address goes on
-        edge = ":" if ip.version == 6 else ""
-        rule = {"name": e["name"], "pattern": rf"(?<![\w.{edge}])" + re.escape(text.strip()) + rf"(?![\w{edge}]|\.\d)",
-                "flags": "", "style": e["style"] or "fill", "on": True,
-                "desc": "; ".join(x for x in (e["desc"], f"in {e['net']}") if x), "extra": dict(e["extra"])}
-        if e["color"]:
-            rule["color"] = e["color"]
-        return rule
+            total = self.lookups.total_entries()
+            names = ", ".join(t.name for t in tables)
+            log(f"lookup: {len(tables)} table{'s' if len(tables) != 1 else ''} ({total} entries)"
+                + (f": {names}" if names else ""))
 
     async def tell(self, sid, cid, text, bad=False):
         try:
@@ -613,25 +556,64 @@ class Prism:
         except (CDPError, asyncio.TimeoutError):
             pass
 
-    async def enhance_from_page(self, sid, cid, payload):
+    async def lookup_from_page(self, sid, cid, payload):
         try:
-            req = json.loads(payload) if len(payload) < 10_000 else {}
-            text = str(req.get("match", ""))[:200]
-        except ValueError:
+            req = json.loads(payload) if len(payload) < 50_000 else {}
+            req_id = int(req.get("reqId", 0))
+            text = str(req.get("match", ""))[:500]
+            rule_name = str(req.get("rule", ""))[:120]
+            groups = req.get("groups")
+        except (ValueError, TypeError):
             return
-        rule = self.lookup_indicator(text)
-        if not rule:
-            log(f"enhance: {text!r} isn't in any lookup network")
+        results = self.lookups.lookup(text, rule_name=rule_name, groups=groups)
+        try:
+            await self.cdp.send("Runtime.evaluate", {
+                "expression": f"globalThis.prismHL && prismHL._lookupResult({req_id}, {json.dumps(results)})",
+                "contextId": cid,
+            }, sid)
+        except (CDPError, asyncio.TimeoutError):
+            pass
+
+    async def _reply_pin(self, sid, cid, req_id, ok, msg):
+        try:
+            await self.cdp.send("Runtime.evaluate", {
+                "expression": f"globalThis.prismHL && prismHL._pinResult({req_id}, {'true' if ok else 'false'}, {json.dumps(msg)})",
+                "contextId": cid,
+            }, sid)
+        except (CDPError, asyncio.TimeoutError):
+            pass
+
+    async def pin_from_page(self, sid, cid, payload):
+        try:
+            req = json.loads(payload) if len(payload) < 50_000 else {}
+            req_id = int(req.get("reqId", 0))
+            text = str(req.get("match", ""))[:500]
+            rule_name = str(req.get("rule", ""))[:120]
+            groups = req.get("groups")
+            wanted = req.get("result") or {}
+        except (ValueError, TypeError):
+            return
+        # Re-run the lookup locally rather than trusting rule fields sent from the page
+        results = self.lookups.lookup(text, rule_name=rule_name, groups=groups)
+        chosen = next((r for r in results if r["source"] == wanted.get("source")
+                       and r["matchedKey"] == wanted.get("matchedKey") and r["name"] == wanted.get("name")), None)
+        if not chosen:
+            chosen = results[0] if results else None
+        if not chosen:
+            await self._reply_pin(sid, cid, req_id, False, "Not in lookup")
             await self.tell(sid, cid, "Not in the lookup", bad=True)
             return
+        rule = make_pin_rule(text, chosen)
         existing = self.added + (json.loads(self.rules)["rules"] if self.rules else [])
         if any(r.get("pattern") == rule["pattern"] for r in existing):
+            await self._reply_pin(sid, cid, req_id, False, "Already pinned")
             await self.tell(sid, cid, "Already has a rule")
             return
         self.added.insert(0, json.loads(normalize([rule]))["rules"][0])
-        log(f"enhance: {text} -> {rule['name']} ({rule['desc']}); {len(self.added)} added this session, "
-            f"Save in the editor keeps them")
-        await self.push_rules(notice=f"Added: {rule['name']}")
+        log(f"pinned: {chosen.get('matchedValue', text)} -> {rule['name']} ({chosen['source']}); "
+            f"{len(self.added)} added this session, Save in the editor keeps them")
+        await self._reply_pin(sid, cid, req_id, True, "Pinned")
+        await self.push_rules(notice=f"Pinned: {rule['name']}")
 
     # saving edits from the page -------------------------------------------
     def save_target(self):
@@ -651,7 +633,11 @@ class Prism:
     def on_binding(self, p, sid):
         if (sid, p.get("executionContextId")) not in self.contexts:  # only Prism's own world, never the page
             return
-        handler = {SAVE_BINDING: self.save_from_page, ENHANCE_BINDING: self.enhance_from_page}.get(p.get("name"))
+        handler = {
+            SAVE_BINDING: self.save_from_page,
+            LOOKUP_BINDING: self.lookup_from_page,
+            PIN_BINDING: self.pin_from_page,
+        }.get(p.get("name"))
         if handler:
             asyncio.ensure_future(handler(sid, p["executionContextId"], p.get("payload") or ""))
 
@@ -704,7 +690,7 @@ class Prism:
     async def setup(self, sid, ti, waiting):
         try:
             await self.cdp.send("Runtime.enable", session=sid)
-            for name in (SAVE_BINDING, ENHANCE_BINDING):
+            for name in (SAVE_BINDING, LOOKUP_BINDING, PIN_BINDING):
                 await self.cdp.send("Runtime.addBinding", {"name": name, "executionContextName": WORLD}, sid)
             await self.cdp.send("Page.enable", session=sid)
             # Cross-origin iframes run in their own process: attach to those too, as they appear. Workers are
@@ -789,27 +775,33 @@ class Prism:
 
     # live changes ---------------------------------------------------------
     async def each_context(self, expr, timeout=10):
-        out = []
-        for (sid, cid) in list(self.contexts):
+        async def run_one(sid, cid):
             try:
                 r = await self.cdp.send("Runtime.evaluate", {"expression": expr, "contextId": cid, "awaitPromise": True,
                                                              "returnByValue": True}, sid, timeout=timeout)
-                out.append((sid, cid, r.get("result", {}).get("value")))
+                return (sid, cid, r.get("result", {}).get("value"))
             except (CDPError, asyncio.TimeoutError):
-                pass
-        return out
+                return None
+
+        results = await asyncio.gather(*(run_one(sid, cid) for (sid, cid) in list(self.contexts)))
+        return [r for r in results if r is not None]
 
     async def reregister(self):
-        """New documents get the current rules and on/off state."""
-        for sid, s in list(self.sessions.items()):
+        """New documents get the current rules, lookup state and on/off state."""
+        src = self.payload()
+
+        async def update_one(sid, s):
             try:
                 if s["script"]:
                     await self.cdp.send("Page.removeScriptToEvaluateOnNewDocument", {"identifier": s["script"]}, sid)
                 r = await self.cdp.send("Page.addScriptToEvaluateOnNewDocument",
-                                        {"source": self.payload(), "worldName": WORLD}, sid)
-                s["script"] = r["identifier"]
+                                        {"source": src, "worldName": WORLD}, sid)
+                if sid in self.sessions:
+                    s["script"] = r["identifier"]
             except (CDPError, asyncio.TimeoutError):
                 pass
+
+        await asyncio.gather(*(update_one(sid, s) for sid, s in list(self.sessions.items())))
 
     async def push_rules(self, notice=None):
         await self.reregister()
@@ -820,6 +812,13 @@ class Prism:
                 f"await globalThis.__PRISM_READY__; return true; }})()")
         n = sum(1 for *_, v in await self.each_context(expr, timeout=60) if v)
         log(f"rules reloaded in {n} frame{'s' if n != 1 else ''}")
+
+    async def sync_lookups(self, reregister=False):
+        """Tell every live frame whether lookups are active and clear their hover lookup cache."""
+        if reregister:
+            await self.reregister()
+        flag = "true" if self.lookups else "false"
+        await self.each_context(f"globalThis.prismHL && prismHL._setLookup({flag})")
 
     async def set_enabled(self, on):
         self.enabled = on
@@ -834,7 +833,9 @@ class Prism:
         frames = [v for *_, v in rows if v and not v.get("top")]
         log(f"{len(self.sessions)} targets, {len(tops)} tabs, {len(frames)} frames with Prism, rules: "
             f"{('Prism link' if is_link(self.args.rules) else self.rules_src or self.args.rules) or 'none'}, "
-            f"{'on' if self.enabled else 'off'}" + (f", {len(self.added)} added by Enhance (not saved)" if self.added else ""))
+            f"{'on' if self.enabled else 'off'}"
+            + (f", {len(self.lookups.tables)} lookup table{'s' if len(self.lookups.tables) != 1 else ''}" if self.lookups else "")
+            + (f", {len(self.added)} pinned (not saved)" if self.added else ""))
         for v in tops:
             print(f"  {v['hits']:>6} hits  {v['rules']} rules  {'on ' if v['on'] else 'off'}  {v['url'][:100]}")
             for p in v.get("paused") or []:
@@ -843,19 +844,15 @@ class Prism:
             print(f"  {sum(f['hits'] for f in frames):>6} hits in {len(frames)} embedded frames")
 
     async def watch_lookup(self):
-        if not self.args.lookup:
+        if not self.lookups.specs or not self.lookups.needs_reload():
             return
         try:
-            if Path(os.path.expanduser(self.args.lookup)).stat().st_mtime == self.lookup_mtime:
-                return
-            had = bool(self.lookup)
-            self.load_lookup()
-            if had != bool(self.lookup):
-                await self.push_rules()  # the Enhance button appears or goes away
+            had = bool(self.lookups)
+            self.load_lookups()
+            await self.sync_lookups(reregister=(had != bool(self.lookups)))
         except (ValueError, OSError) as e:
-            log(f"{self.args.lookup}: not reloaded, {e}")
-            self.lookup_mtime = None if not Path(os.path.expanduser(self.args.lookup)).exists() else \
-                Path(os.path.expanduser(self.args.lookup)).stat().st_mtime
+            log(f"lookup: not reloaded, {e}")
+            self.lookups.snapshot_mtimes()
 
     async def watch_rules(self):
         """Reload when the rules file changes, or when a newer one lands in the folder or pattern --rules names."""
@@ -899,10 +896,12 @@ class Prism:
 HELP = """commands:
   status         tabs, hit counts, rules that aren't running
   on | off       turn highlighting on or off everywhere
-  reload         re-read the rules file now (it also reloads by itself when the file changes)
+  reload         re-read the rules and lookup files now (they also reload when changed)
   rules <path>   switch to another rules file (CSV, TSV, .prism.json or a Prism rule link)
   starter        switch to starter.csv
-  added          rules the Enhance button added this session (Save in a tab's rules editor keeps them)
+  lookups        list loaded lookup tables and their key types
+  lookup <path>  add another lookup CSV/TSV file or folder (use `lookup clear` to unload all)
+  added          rules pinned from lookups this session (Save in a tab's rules editor keeps them)
   added clear    remove them from every tab
   open <url>     open a new tab
   quit           remove Prism from every page and exit (closes the browser if Prism launched it)"""
@@ -977,8 +976,10 @@ async def main():
                     help="extra browser command-line switch, e.g. --browser-arg=--start-maximized (repeatable)")
     ap.add_argument("--headless", action="store_true", help="run the launched browser headless (testing)")
     ap.add_argument("--no-ui", action="store_true", help="no floating Prism control in pages")
-    ap.add_argument("--lookup", metavar="FILE", help="networks for the hover card's Enhance button: a CSV/TSV with "
-                                                    "cidr,name,color,desc (and any extra columns); reloaded when it changes")
+    ap.add_argument("--lookup", action="append", default=[], metavar="FILE|FOLDER",
+                    help="local CSV/TSV lookup table(s) or folder for live hover enrichment and pinning "
+                         "(subnets, IPs, domains, hosts, users, hashes, paths, globs, regexes, keys). "
+                         "Repeatable; reloaded when files change")
     ap.add_argument("--no-copy", action="store_true", help="no Copy match / Copy context buttons on the hover card")
     ap.add_argument("--no-match", action="store_true", help="don't repeat the matched text on the hover card "
                                                            "(capture groups still show)")
@@ -1013,9 +1014,9 @@ async def main():
         sys.exit(f"{args.rules}: {e}")
     try:
         if args.lookup:
-            read_lookup(args.lookup)
+            LookupEngine(args.lookup).load()
     except (ValueError, OSError) as e:
-        sys.exit(f"{args.lookup}: {e}")
+        sys.exit(f"lookup: {e}")
     if args.attach:
         ws = await ws_url(args.attach)
         if not ws:
@@ -1103,9 +1104,9 @@ async def main():
     except (ValueError, OSError) as e:
         sys.exit(f"{args.rules}: {e}")
     try:
-        prism.load_lookup()
+        prism.load_lookups()
     except (ValueError, OSError) as e:
-        sys.exit(f"{args.lookup}: {e}")
+        sys.exit(f"lookup: {e}")
     await prism.start()
     for u in args.urls:
         await cdp.send("Target.createTarget", {"url": u})
@@ -1152,6 +1153,10 @@ async def main():
                     await prism.set_enabled(cmd == "on")
                 elif cmd == "reload":
                     prism.load_rules_file()
+                    if prism.lookups.specs:
+                        had = bool(prism.lookups)
+                        prism.load_lookups()
+                        await prism.sync_lookups(reregister=(had != bool(prism.lookups)))
                     await prism.push_rules()
                 elif cmd in ("rules", "starter") and (rest or cmd == "starter"):
                     before = (args.rules, prism.rules_src, prism.rules_mtime)
@@ -1163,13 +1168,38 @@ async def main():
                         raise
                     log("rules:", "Prism link" if used is None else used)
                     await prism.push_rules()
+                elif cmd in ("lookups", "lookup"):
+                    arg = rest.strip().strip('"\'')
+                    if not arg:
+                        if not prism.lookups.tables:
+                            log("no lookup tables loaded (use `lookup <file|folder>` or `--lookup`)")
+                        else:
+                            for t in prism.lookups.tables:
+                                print(f"  {t.summary()}  [{t.path}]")
+                    elif arg == "clear":
+                        had = bool(prism.lookups)
+                        prism.lookups.specs.clear()
+                        prism.lookups.tables.clear()
+                        prism.lookups._mtimes.clear()
+                        await prism.sync_lookups(reregister=had)
+                        log("cleared lookup tables")
+                    else:
+                        had = bool(prism.lookups)
+                        before_specs = list(prism.lookups.specs)
+                        prism.lookups.specs.append(arg)
+                        try:
+                            prism.load_lookups()
+                        except Exception:
+                            prism.lookups.specs = before_specs
+                            raise
+                        await prism.sync_lookups(reregister=(had != bool(prism.lookups)))
                 elif cmd == "added":
                     if rest.strip() == "clear":
                         n = len(prism.added); prism.added = []
                         await prism.push_rules()
-                        log(f"removed {n} added rule{'s' if n != 1 else ''}")
+                        log(f"removed {n} pinned rule{'s' if n != 1 else ''}")
                     elif not prism.added:
-                        log("nothing added this session" + ("" if prism.lookup else " (no --lookup file loaded)"))
+                        log("nothing pinned this session" + ("" if prism.lookups else " (no --lookup tables loaded)"))
                     else:
                         for r in prism.added:
                             print(f"  {r['name']:24} {r['pattern']}   {r.get('desc', '')}")

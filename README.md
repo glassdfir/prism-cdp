@@ -54,25 +54,35 @@ Click **Rules** on the Prism control in any tab for the rules editor. Each rule 
 
 Saving goes through a channel that only exists in Prism's isolated world, so the page's own scripts can't call it or see your rules, and the controller decides which file is written.
 
-### Enhance: look an address up
+### Lookups: enrich on hover and pin as rules
 
-Give Prism CDP a table of your networks and every IP address it highlights gets an **Enhance** button on its hover card:
+Give Prism CDP one or more local CSV/TSV reference tables (or a folder of them) and hovering any matching hit automatically enriches the hover card from Python—no network requests, no page reload:
 
 ```sh
-python3 prism_cdp.py --rules my-signatures.csv --lookup examples/subnets.csv
+python3 prism_cdp.py --rules my-signatures.csv --lookup examples/subnets.csv --lookup examples/assets.csv
+python3 prism_cdp.py --rules my-signatures.csv --lookup ./lookups/
 ```
 
-```csv
-cidr,name,color,desc,owner
-10.0.0.0/16,Corporate LAN,#94a3b8,All internal ranges,IT
-10.0.1.0/24,Finance VLAN,#f2a93b,Finance workstations,Finance
-```
+Prism detects how to index each table from its header row:
 
-Click **Enhance** on `10.0.1.21` and Prism CDP looks it up in Python, finds the most specific network it belongs to (the /24, not the /16), and adds a rule for that exact address to every tab: the network's name and color, its notes, and any extra columns (`owner` here) on the hover card. The new rule sits above your others, so its color wins.
+| Key column(s) | How it matches |
+|---|---|
+| `cidr`, `subnet`, `network`, `range` | Longest-prefix IPv4/IPv6 CIDR match (defanged `[.]`/`[:]`, `ip:port`, and URLs handled) |
+| `ip`, `ipv4`, `ipv6`, `address` | Exact canonical IP (or CIDR if the cell has `/`) |
+| `domain`, `fqdn`, `suffix`, `dns` | Longest-suffix domain match (`a.b.files.example` matches `files.example`; extracts host from URLs) |
+| `host`, `hostname`, `asset`, `computer`, `device` | Exact hostname, falling back from FQDN (`wks-01.corp.local` → `wks-01`) |
+| `user`, `username`, `account`, `email`, `upn` | Exact identity, falling back past `DOMAIN\` or `@domain` |
+| `hash`, `sha256`, `sha1`, `md5`, `imphash` | Exact lowercase hex hash |
+| `prefix`, `path`, `regkey`, `registry`, `url_prefix` | Longest-prefix match respecting path/registry separators |
+| `glob`, `wildcard` | Wildcard pattern (`WKS-FIN-*`) |
+| `regex`, `pattern` | Regular expression |
+| `event_id`, `mitre`, `port`, `cve`, `sid`, `key`, `value`, `ioc` | Exact case-insensitive match |
 
-- Defanged addresses (`10.0.1[.]21`) and IPv6 networks work too. Addresses in none of the networks get a "Not in the lookup" notice.
-- Added rules last for the session and survive reloads of your rules file. They show in the rules editor, so **Save** writes them to your file if you want to keep them. `added` in the terminal lists them, and `added clear` removes them.
-- The lookup file reloads when it changes, like the rules file.
+One CSV can index **multiple key columns** at once (for example, a CMDB or EDR asset export with `hostname,ip,user,name,color,desc,owner,criticality`—hovering either `WKS-01` or `10.0.1.21` surfaces the same row and shows its sibling fields). If a value matches multiple tables (like `assets.csv` and `subnets.csv`), every matching source appears on the hover card ordered by specificity.
+
+- **Pin rule:** Each enrichment entry has a **Pin rule** button that promotes that indicator into a high-priority session rule across every open tab. Pinned rules survive reloads of your rules file, appear in the rules editor (so **Save** writes them to disk), and can be managed with `added` / `added clear`.
+- **Optional directives** in leading `#` comments above the header: `# keys: col1, col2=domain` (custom key columns/types), `# type: domain` (override matcher type), `# only: Event ID` (scope a table to specific rule names), `# name: Assets` (label shown on the card). You can also pass `--lookup file.csv:col1,col2`.
+- **Live reloads:** Editing, adding, or removing lookup files updates every tab's hover enrichment within a second without re-scanning open pages.
 
 ### Build them in Prism
 
@@ -127,14 +137,15 @@ Type these at the `prism_cdp.py` prompt:
 |---|---|
 | `status` | Tabs, hit counts, and any rules that aren't running (and why) |
 | `on` / `off` | Turn highlighting on or off everywhere |
-| `reload` | Re-read the rules file now |
+| `reload` | Re-read the rules and lookup files now |
 | `rules <path>` | Switch to another rules file |
 | `starter` | Switch to `starter.csv` |
-| `added` / `added clear` | List, or remove, the rules Enhance added this session |
+| `lookups` / `lookup <path>` | List loaded lookup tables, add another file or folder, or `lookup clear` |
+| `added` / `added clear` | List, or remove, the rules pinned from lookups this session |
 | `open <url>` | Open a new tab |
 | `quit` (or Ctrl+C, or Ctrl+Break on Windows) | Remove Prism from every page and exit. Closes the browser if Prism launched it, unless `--keep-open`. |
 
-Each tab also gets the floating **Prism** control (bottom right): **Rules** opens the editor, **Off** turns highlighting off in that tab, and **✕** removes Prism from it until the tab reloads. `--no-ui` hides that control. Other options: `--off` (start with highlighting off), `--no-copy` (no copy buttons on the hover card), `--no-match` (don't repeat the matched text on the hover card; capture groups still show), `--lookup FILE` (networks for the Enhance button), `--context [N]` (also show the text around each hit on the hover card, N characters each side, 100 if you leave N out; it's off by default because on a live page that text is already on screen), `--browser PATH` or `PRISM_BROWSER` (another Chromium browser), `--browser-arg ARG`, `--profile DIR`, `-v`.
+Each tab also gets the floating **Prism** control (bottom right): **Rules** opens the editor, **Off** turns highlighting off in that tab, and **✕** removes Prism from it until the tab reloads. `--no-ui` hides that control. Other options: `--off` (start with highlighting off), `--no-copy` (no copy buttons on the hover card), `--no-match` (don't repeat the matched text on the hover card; capture groups still show), `--lookup FILE|FOLDER` (repeatable CSV/TSV lookup tables or folder for hover enrichment and pinning), `--context [N]` (also show the text around each hit on the hover card, N characters each side, 100 if you leave N out; it's off by default because on a live page that text is already on screen), `--browser PATH` or `PRISM_BROWSER` (another Chromium browser), `--browser-arg ARG`, `--profile DIR`, `-v`.
 
 ## How it stays out of the way
 
@@ -155,8 +166,9 @@ Each tab also gets the floating **Prism** control (bottom right): **Rules** open
 ## Files
 
 - `prism_cdp.py` is the controller: launching and attaching, the pipe and WebSocket transports, tab and frame tracking, and live rule reloads.
-- `examples/case01.prism.json` holds the rules from the screenshot, for [Case 01](https://jon.glass/cases/arclight/): `python3 prism_cdp.py --rules examples/case01.prism.json https://jon.glass/cases/arclight/`. It's a Prism rule file, so it also opens in the Prism web app (**Sets → Load rules from a file…**) if you want to edit it there.
-- `examples/subnets.csv` is an example `--lookup` table for the Enhance button.
+- `lookup.py` is the local multi-type lookup engine: CIDR subnets, IPs, domain suffixes, multi-column asset tables, users, hashes, path/registry prefixes, globs, regexes, and exact keys.
+- `examples/case01.prism.json` and `examples/case01.csv` hold the rules from the screenshot, for [Case 01](https://jon.glass/cases/arclight/): `python3 prism_cdp.py --rules examples/case01.prism.json https://jon.glass/cases/arclight/`. The `.prism.json` file also opens in the Prism web app (**Sets → Load rules from a file…**) if you want to edit it there.
+- `examples/subnets.csv`, `examples/assets.csv`, and `examples/domains.csv` are example `--lookup` tables for live hover enrichment and pinning.
 - `starter.csv` holds starter DFIR signatures (tooling, URLs, IPs, hashes, paths, registry keys and more). It's also offered by the **Starter rules** button in each tab, and it's a working example of the CSV format.
 - `engine.js` is the highlighter injected into every page, adapted from Prism's.
 
