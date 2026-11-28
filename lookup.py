@@ -53,6 +53,12 @@ KEY_TYPE_ALIASES = {
     "id": ("exact", "exact"),
 }
 
+# Headers that often hold something else in an export (a row ID, a street address, a rules file's
+# patterns). They're lookup keys only when named in `# keys:` or `--lookup file.csv:col` -- except
+# `address`, which becomes an IP key when most of its values really are IP addresses.
+EXPLICIT_ONLY = {"id", "key", "value", "pattern"}
+SNIFFED = {"address"}
+
 VALID_TYPES = {"cidr", "ip", "domain", "exact", "host", "user", "hash", "prefix", "glob", "regex"}
 
 # Lower rank wins when ordering matches from multiple lookup tables.
@@ -266,8 +272,12 @@ class LookupTable:
                     continue
                 if row[0].lstrip().startswith("#"):
                     if header is None:
-                        leading_comments.append(row[0])
-                    continue
+                        # The CSV reader split the line at its commas: put them back, or "# keys: hostname, ip"
+                        # would lose everything after "hostname"
+                        leading_comments.append(delim.join(row))
+                        continue
+                    if not any(c.strip() for c in row[1:]):
+                        continue  # a note between rows; a row like "#ef5b5b,10.0.1.0/24,..." is data
                 if header is None:
                     header = [h.strip() for h in row]
                     continue
@@ -305,7 +315,12 @@ class LookupTable:
             for h in header:
                 if not h or META_COLUMNS.get(h.lower()):
                     continue
-                pair = KEY_TYPE_ALIASES.get(_norm_header(h))
+                n = _norm_header(h)
+                if n in EXPLICIT_ONLY:
+                    continue
+                if n in SNIFFED and not self._mostly_ips(header.index(h), rows):
+                    continue
+                pair = KEY_TYPE_ALIASES.get(n)
                 if pair:
                     if override_type:
                         pair = override_type
@@ -314,8 +329,8 @@ class LookupTable:
         if not self.key_specs:
             raise ValueError(
                 f"{p.name}: no recognized key column in header ({', '.join(header)}). "
-                f"Use a standard column (cidr, ip, domain, hostname, user, hash, path, glob, regex, key) "
-                f"or add `# keys: <column>` above the header."
+                f"Use a standard column (cidr, ip, domain, hostname, user, hash, path, glob, regex) "
+                f"or add `# keys: <column>` above the header (needed for id, key, value and pattern columns)."
             )
 
         key_col_names = {col for col, _, _ in self.key_specs}
@@ -376,6 +391,20 @@ class LookupTable:
 
         self._prefixes.sort(key=lambda x: len(x[0]), reverse=True)
         self._globs.sort(key=lambda x: x[1], reverse=True)
+
+    @staticmethod
+    def _mostly_ips(i, rows):
+        """True if at least 80% of a column's non-empty values are IP addresses or networks."""
+        vals = [r[i].strip() for _, r in rows if i < len(r) and r[i].strip()]
+        if not vals:
+            return False
+        def ok(v):
+            try:
+                ipaddress.ip_network(defang(v), strict=False)
+                return True
+            except ValueError:
+                return extract_ip(v) is not None
+        return sum(ok(v) for v in vals) >= 0.8 * len(vals)
 
     def _index_value(self, mtype, kind, col, raw_val, entry, line_num, warn):
         if mtype == "cidr" or (mtype == "ip" and "/" in raw_val):

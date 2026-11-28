@@ -68,15 +68,15 @@ Prism detects how to index each table from its header row:
 | Key column(s) | How it matches |
 |---|---|
 | `cidr`, `subnet`, `network`, `range` | Longest-prefix IPv4/IPv6 CIDR match (defanged `[.]`/`[:]`, `ip:port`, and URLs handled) |
-| `ip`, `ipv4`, `ipv6`, `address` | Exact canonical IP (or CIDR if the cell has `/`) |
+| `ip`, `ipv4`, `ipv6`, `address` | Exact canonical IP (or CIDR if the cell has `/`). `address` counts only when most of its values are IPs, so a street-address column is left alone |
 | `domain`, `fqdn`, `suffix`, `dns` | Longest-suffix domain match (`a.b.files.example` matches `files.example`; extracts host from URLs) |
 | `host`, `hostname`, `asset`, `computer`, `device` | Exact hostname, falling back from FQDN (`wks-01.corp.local` → `wks-01`) |
 | `user`, `username`, `account`, `email`, `upn` | Exact identity, falling back past `DOMAIN\` or `@domain` |
 | `hash`, `sha256`, `sha1`, `md5`, `imphash` | Exact lowercase hex hash |
 | `prefix`, `path`, `regkey`, `registry`, `url_prefix` | Longest-prefix match respecting path/registry separators |
 | `glob`, `wildcard` | Wildcard pattern (`WKS-FIN-*`) |
-| `regex`, `pattern` | Regular expression |
-| `event_id`, `mitre`, `port`, `cve`, `sid`, `key`, `value`, `ioc` | Exact case-insensitive match |
+| `regex` | Regular expression (a `pattern` column too, when named in `# keys:`) |
+| `event_id`, `mitre`, `port`, `cve`, `sid`, `ioc` | Exact case-insensitive match. Generic columns (`id`, `key`, `value`) are keys only when named in `# keys:`, since exports often use them for something else |
 
 One CSV can index **multiple key columns** at once (for example, a CMDB or EDR asset export with `hostname,ip,user,name,color,desc,owner,criticality`—hovering either `WKS-01` or `10.0.1.21` surfaces the same row and shows its sibling fields). If a value matches multiple tables (like `assets.csv` and `subnets.csv`), every matching source appears on the hover card ordered by specificity.
 

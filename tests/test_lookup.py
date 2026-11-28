@@ -208,6 +208,72 @@ class TestLookupEngine(unittest.TestCase):
         asyncio.run(run())
 
 
+class TestLookupTableParsing(unittest.TestCase):
+    """Header and comment handling found in review (2026-11-28)."""
+
+    def write(self, d, name, text):
+        p = Path(d) / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def test_directives_keep_their_commas(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = lookup.LookupTable(self.write(d, "keys.csv",
+                "# keys: hostname, ip\n# only: IPv4, Case hosts\nhostname,ip,owner\nWKS-01,10.0.1.21,Finance\n"))
+            self.assertEqual([(c, k) for c, _, k in t.key_specs], [("hostname", "host"), ("ip", "ip")])
+            self.assertEqual(t.only, {"ipv4", "case hosts"})
+            self.assertIsNotNone(t.query(["10.0.1.21"], rule_name="IPv4"))
+            self.assertIsNotNone(t.query(["WKS-01"], rule_name="Case hosts"))
+
+    def test_rows_starting_with_hash_below_the_header_are_data(self):
+        with tempfile.TemporaryDirectory() as d:
+            t = lookup.LookupTable(self.write(d, "colorfirst.csv",
+                "color,cidr,name\n#ef5b5b,10.0.1.0/24,Finance VLAN\n# servers below\n#94a3b8,10.0.0.0/16,Corporate LAN\n"))
+            self.assertEqual(t.count, 2)  # the note line is skipped, the two color-first rows are not
+            self.assertEqual(t.query(["10.0.1.21"])["name"], "Finance VLAN")
+            t = lookup.LookupTable(self.write(d, "channels.csv", "key,name\n#incident,IR channel\n"),
+                                   explicit_keys=[("key", None)])
+            self.assertEqual(t.query(["#incident"])["name"], "IR channel")
+
+    def test_generic_headers_are_keys_only_when_asked(self):
+        with tempfile.TemporaryDirectory() as d:
+            warns = []
+            t = lookup.LookupTable(self.write(d, "cmdb.csv",
+                "hostname,id,address,name\nWKS-01,12,1 Main St,Virginia's laptop\n"), warn=warns.append)
+            self.assertEqual([c for c, _, _ in t.key_specs], ["hostname"])
+            self.assertEqual(warns, [])
+            self.assertIsNone(t.query(["12"]))
+            # an Address column that really holds addresses (a DHCP export) is still a key
+            t = lookup.LookupTable(self.write(d, "dhcp.csv", "Address,Hostname\n10.0.1.21,WKS-01\n10.0.0.10,DC-01\n"))
+            self.assertIn(("Address", "ip"), [(c, k) for c, _, k in t.key_specs])
+            # and a generic column named in # keys: works
+            t = lookup.LookupTable(self.write(d, "ids.csv", "# keys: id\nid,name\n4625,Failed logon\n"))
+            self.assertEqual(t.query(["4625"])["name"], "Failed logon")
+
+
+class TestPinSafety(unittest.TestCase):
+    def test_pin_never_substitutes_a_different_entry(self):
+        sent = []
+
+        class FakeCDP:
+            async def send(self, method, params=None, session=None, timeout=20):
+                sent.append((method, params, session))
+                return {"result": {"value": True}, "identifier": "sc1"}
+
+        args = SimpleNamespace(off=False, verbose=False, rules=None, no_ui=False, context=0, no_copy=False,
+                               no_match=False, lookup=[str(ROOT / "examples" / "subnets.csv")])
+        prism = prism_cdp.Prism(FakeCDP(), args)
+        prism.load_lookups(quiet=True)
+        prism.contexts[("s1", 1)] = "f1"
+        # The page asks to pin an entry the table no longer has (it changed after the hover)
+        asyncio.run(prism.pin_from_page("s1", 1, json.dumps({
+            "reqId": 3, "match": "10.0.1.21", "rule": "IPv4",
+            "result": {"source": "subnets", "matchedKey": "10.9.0.0/16", "name": "Gone"},
+        })))
+        self.assertEqual(prism.added, [])
+        self.assertTrue(any("Lookup changed" in p["expression"] for _, p, _ in sent))
+
+
 class TestEngineJS(unittest.TestCase):
     JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
 

@@ -280,11 +280,16 @@ globalThis.__PRISM_READY__ = (async () => {
     const box = card.querySelector(`.enrich[data-enrich="${hitIndex}"]`);
     if (!box) return;
     const seen = card._enrichSeen || (card._enrichSeen = new Set());
+    // A pinned rule carries its lookup entry's name and color; when it's already on this card, don't repeat
+    // the entry (and its Pin rule button) underneath
+    const byId = new Map(rules.map((r) => [r.id, r]));
+    const onCard = card._data.list.map((h) => byId.get(h.rid)).filter(Boolean);
+    const pinnedHere = (res) => onCard.some((r) => r.name === res.name && (!res.color || r.color === res.color));
     const store = card._enrich || (card._enrich = []);
     const items = [];
     for (const res of results) {
       const sig = `${res.source}\0${res.matchedKey}\0${res.name}`;
-      if (seen.has(sig)) continue;
+      if (seen.has(sig) || pinnedHere(res)) continue;
       seen.add(sig);
       const idx = store.length;
       store.push({ match, rule: ruleName, groups, result: res });
@@ -301,14 +306,14 @@ globalThis.__PRISM_READY__ = (async () => {
     setHTML(box, items.join(''));
     applyBg(box);
   }
-  function requestLookup(hitIndex, node, match, ruleName, groups) {
+  function requestLookup(hitIndex, hit, node, match, ruleName, groups) {
     const cacheKey = `${ruleName}\0${match}${groups ? '\0' + JSON.stringify(groups) : ''}`;
     if (lookupCache.has(cacheKey)) {
       renderEnrichment(hitIndex, match, ruleName, groups, lookupCache.get(cacheKey));
       return;
     }
     const reqId = ++lookupSeq;
-    pendingLookups.set(reqId, { cacheKey, hitIndex, node, match, rule: ruleName, groups });
+    pendingLookups.set(reqId, { cacheKey, hitIndex, hit, node, match, rule: ruleName, groups });
     if (pendingLookups.size > 64) pendingLookups.delete(pendingLookups.keys().next().value);
     globalThis.__prismLookup(JSON.stringify({ reqId, match, rule: ruleName, groups }));
   }
@@ -340,7 +345,7 @@ globalThis.__PRISM_READY__ = (async () => {
     if (canLookup()) {
       list.forEach((h, i) => {
         const r = byId.get(h.rid);
-        requestLookup(i, node, node.data.slice(h.s, h.e), r.name, h.g);
+        requestLookup(i, h, node, node.data.slice(h.s, h.e), r.name, h.g);
       });
     }
   }
@@ -733,7 +738,9 @@ globalThis.__PRISM_READY__ = (async () => {
       pendingLookups.delete(reqId);
       if (lookupCache.size >= 500) lookupCache.delete(lookupCache.keys().next().value);
       lookupCache.set(req.cacheKey, results || []);
-      if (shown && card._data && card._data.node === req.node && results && results.length) {
+      // Only into the card it was asked for: the mouse may have moved to another hit on the same line since,
+      // and a late reply would otherwise fill that hit's slot with the wrong row
+      if (shown && card._data && card._data.node === req.node && card._data.list[req.hitIndex] === req.hit && results && results.length) {
         renderEnrichment(req.hitIndex, req.match, req.rule, req.groups, results);
         if (card._data.list[0]) place(card._data.list[0].range);
       }

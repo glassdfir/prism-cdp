@@ -597,6 +597,10 @@ class Prism:
         results = self.lookups.lookup(text, rule_name=rule_name, groups=groups)
         chosen = next((r for r in results if r["source"] == wanted.get("source")
                        and r["matchedKey"] == wanted.get("matchedKey") and r["name"] == wanted.get("name")), None)
+        if not chosen and wanted and results:
+            # The entry that was clicked isn't there any more (a lookup file changed): don't pin something else
+            await self._reply_pin(sid, cid, req_id, False, "Lookup changed; hover again")
+            return
         if not chosen:
             chosen = results[0] if results else None
         if not chosen:
