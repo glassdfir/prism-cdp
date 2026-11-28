@@ -368,7 +368,7 @@ globalThis.__PRISM_READY__ = (async () => {
     })) };
   }
   // Each pattern runs first in a worker against text built to make regexes stall. A page's security policy may
-  // block blob: workers; then a simpler check runs instead, since a stalled regex would freeze the page.
+  // block blob: workers; then stallsHere() tests the pattern on the page instead, since a stalled regex would freeze it.
   const CHECK_SRC = `onmessage = (e) => { const re = new RegExp(e.data.p, Array.from(new Set((e.data.f + 'g').split(''))).join(''));
     const tests = ['a'.repeat(4000) + '!', ' '.repeat(4000) + '!', 'x '.repeat(3000) + '!', '1.'.repeat(2000) + '!', '-_.'.repeat(1500) + '!',
       'ab'.repeat(3000) + 'c', '0'.repeat(4000) + 'z', 'A1b2'.repeat(1500) + '"', '\\\\\\\\'.repeat(2000) + 'x',
@@ -376,28 +376,50 @@ globalThis.__PRISM_READY__ = (async () => {
     for (const t of tests) { re.lastIndex = 0; let m, n = 0; while ((m = re.exec(t)) !== null && n++ < 5000) if (!m[0].length) re.lastIndex++; }
     postMessage('ok'); };`;
   let workerBlocked = false;
-  // Fallback when workers are blocked: a group that repeats and contains its own repetition, like (a+)+ or (\w+\s?)*
-  // (only unbounded repetition counts: {1,3} inside {3} is fine, + or {2,} inside + or * is not)
-  const risky = (p) => /\((?:[^()\\]|\\.)*(?:[+*]|,\})(?:[^()\\]|\\.)*\)(?:[+*]|\{\d+,\})/.test(p);
+  // Fallback when the page blocks workers (strict CSPs and Trusted Types, as on Microsoft 365): run the pattern here,
+  // on the same kinds of text the worker uses, starting tiny and growing. Catastrophic backtracking grows
+  // exponentially, so it shows within a few steps and is stopped at about 25 ms; a linear pattern never gets close.
+  // (Slowdowns that only show on very long text can't be caught this way.)
+  const PROBES = [(n) => 'a'.repeat(n) + '!', (n) => ' '.repeat(n) + '!', (n) => 'x '.repeat(n) + '!', (n) => '1.'.repeat(n) + '!',
+    (n) => '-_.'.repeat(n) + '!', (n) => 'ab'.repeat(n) + 'c', (n) => '0'.repeat(n) + 'z', (n) => 'A1b2'.repeat(n) + '"',
+    (n) => '\\'.repeat(n) + 'x', (n) => 'C:\\a'.repeat(n) + '\n', (n) => 'a.'.repeat(n) + '@', (n) => '/a'.repeat(n) + ' '];
+  function stallsHere(pattern, flags) {
+    const re = new RegExp(pattern, Array.from(new Set((flags + 'g').split(''))).join(''));
+    // plus runs of the pattern's own literal characters, so (x+x+)+y meets a long run of x
+    const own = [...new Set(pattern.replace(/\\./g, '').match(/[A-Za-z0-9]/g) || [])].slice(0, 8).map((c) => (n) => c.repeat(n) + '\u0001');
+    for (const make of [...PROBES, ...own]) {
+      for (let n = 4; n <= 48; n += 4) {
+        const text = make(n), t0 = performance.now();
+        re.lastIndex = 0; let m, k = 0;
+        while ((m = re.exec(text)) !== null && k++ < 2000) if (!m[0].length) re.lastIndex++;
+        if (performance.now() - t0 > 25) return true;
+      }
+    }
+    return false;
+  }
   function check(r) {
     try { new RegExp(r.pattern, r.flags); } catch (e) { r.paused = 'invalid: ' + e.message; return Promise.resolve(); }
-    if (workerBlocked) { if (risky(r.pattern)) r.paused = 'paused: nested repetition can stall, and it could not be tested here'; return Promise.resolve(); }
+    if (workerBlocked) { if (stallsHere(r.pattern, r.flags)) r.paused = 'paused: stalls on some text (tested on this page)'; return Promise.resolve(); }
     return new Promise((resolve) => {
       let w, url;
       // Revoked once the worker has finished, so blobs don't pile up for the life of the tab
       const free = () => { try { w && w.terminate(); } catch (e) {} if (url) { URL.revokeObjectURL(url); url = null; } };
       try { url = URL.createObjectURL(new Blob([CHECK_SRC], { type: 'text/javascript' })); w = new Worker(url); }
-      catch (e) { free(); workerBlocked = true; console.warn('[Prism] Background workers are blocked here, so patterns get a simpler check. Patterns with nested repetition are paused.'); return check(r).then(resolve); }
+      catch (e) { free(); workerBlocked = true; console.warn('[Prism] Background workers are blocked here, so patterns are tested on the page instead.'); return check(r).then(resolve); }
       const done = (slow) => { clearTimeout(t); free(); if (slow) r.paused = 'paused: stalls on some text'; resolve(); };
       const t = setTimeout(() => done(true), 1500);
       w.onmessage = () => done(false);
-      w.onerror = (e) => { e.preventDefault(); clearTimeout(t); free(); workerBlocked = true; console.warn('[Prism] Background workers are blocked here, so patterns get a simpler check. Patterns with nested repetition are paused.'); check(r).then(resolve); };
+      w.onerror = (e) => { e.preventDefault(); clearTimeout(t); free(); workerBlocked = true; console.warn('[Prism] Background workers are blocked here, so patterns are tested on the page instead.'); check(r).then(resolve); };
       w.postMessage({ p: r.pattern, f: r.flags });
     });
   }
   let setName = '', all = [];
+  // Re-running Prism (a rules reload) stops this engine while it may be awaiting a check above; without these,
+  // the old run would wake up, compile its old rules and start a second engine in the same frame
+  let dead = false, loadSeq = 0;
   async function useRules(found) {
-    for (const r of found.rules) await check(r);
+    const mine = ++loadSeq;
+    for (const r of found.rules) { await check(r); if (dead || mine !== loadSeq) return; }
     all = found.rules; setName = found.name;
     stop();
     compile(all);
@@ -407,7 +429,7 @@ globalThis.__PRISM_READY__ = (async () => {
     panelCount(total);
   }
   function start() {
-    if (on) return;
+    if (on || dead) return;
     on = true;
     mo.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
     pending.add(document.body || document.documentElement);
@@ -479,6 +501,10 @@ globalThis.__PRISM_READY__ = (async () => {
     $p('tog').textContent = on ? 'Off' : 'On';
   }
   function notice(text, bad) {
+    for (const b of card.querySelectorAll('button[data-enhance][disabled]')) {
+      b.textContent = text;
+      setTimeout(() => { b.disabled = false; b.textContent = 'Enhance'; }, 2500);
+    }
     clearTimeout(noticeT);
     const el = $p('n'); el.textContent = text; el.className = 'n ' + (bad ? 'bad' : 'ok');
     if (bad) { $p('sum').textContent = text; $p('save').textContent = canSave() ? 'Save' : 'Apply'; validate(); }
@@ -488,7 +514,7 @@ globalThis.__PRISM_READY__ = (async () => {
   // ---------- The rules editor ----------
   // Works on a draft copy of the rules. Save hands the draft to the controller, which writes the rules file and
   // reloads every tab; without a controller (or for pasted rules) it applies to this tab only.
-  let draft = [];
+  let draft = [], draftName = '';
   const STYLE_NAMES = { fill: 'Fill', underline: 'Underline', box: 'Box', text: 'Text color' };
   const extraKeys = () => [...new Set(draft.flatMap((r) => Object.keys(r.extra || {})))];
   function hitCounts() {
@@ -502,6 +528,7 @@ globalThis.__PRISM_READY__ = (async () => {
     return '';
   }
   function openEditor() {
+    draftName = setName;
     draft = all.map((r) => ({ id: r.id, name: r.name, pattern: r.pattern, flags: r.flags, color: r.color, style: r.style, desc: r.desc,
       on: r.on !== false, extra: { ...(r.extra || {}) }, paused: r.paused, ...(typeof r.ioc === 'boolean' ? { ioc: r.ioc } : {}) }));
     $p('pastebox').hidden = true;
@@ -512,7 +539,7 @@ globalThis.__PRISM_READY__ = (async () => {
   }
   function drawEditor() {
     const counts = hitCounts(), keys = extraKeys();
-    $p('sum').textContent = draft.length ? `${draft.length} rule${draft.length === 1 ? '' : 's'}${setName ? ` · ${setName}` : ''}` : '';
+    $p('sum').textContent = draft.length ? `${draft.length} rule${draft.length === 1 ? '' : 's'}${draftName ? ` · ${draftName}` : ''}` : '';
     setHTML($p('list'), draft.length ? draft.map((r, i) => {
       const n = counts.get(r.id), bad = problem(r);
       return `<div class="rule${r.on ? '' : ' off'}${bad ? ' bad' : ''}" data-i="${i}">
@@ -533,9 +560,9 @@ globalThis.__PRISM_READY__ = (async () => {
     validate();
   }
   function validate() {
-    const bad = draft.some((r) => problem(r));
+    const bad = !draft.length || draft.some((r) => problem(r));
     $p('save').disabled = bad;
-    $p('save').title = bad ? 'Fix the rules marked in red first' : '';
+    $p('save').title = !draft.length ? 'Add at least one rule' : bad ? 'Fix the rules marked in red first' : '';
   }
   $p('list').addEventListener('input', (e) => {
     const el = e.target, row = el.closest('.rule'); if (!row) return;
@@ -566,14 +593,14 @@ globalThis.__PRISM_READY__ = (async () => {
   };
   $p('cancel').onclick = () => { $p('box').hidden = true; };
   $p('save').onclick = async () => {
-    if (draft.some((r) => problem(r))) return;
+    if (!draft.length || draft.some((r) => problem(r))) return;
     const out = draft.map(({ id, paused, ...r }) => r);
     if (canSave()) {
       $p('save').disabled = true; $p('save').textContent = 'Saving…';
-      globalThis.__prismSave(JSON.stringify({ name: setName, rules: out }));  // the controller reloads every tab, this one included
+      globalThis.__prismSave(JSON.stringify({ name: draftName, rules: out }));  // the controller reloads every tab, this one included
       return;
     }
-    await useRules(await parseRules(JSON.stringify({ name: setName, rules: out })));
+    await useRules(await parseRules(JSON.stringify({ name: draftName, rules: out })));
     $p('box').hidden = true; notice('Applied to this tab');
   };
   $p('paste').onclick = () => { $p('pastebox').hidden = !$p('pastebox').hidden; $p('perr').textContent = ''; if (!$p('pastebox').hidden) $p('ta').focus(); };
@@ -582,7 +609,7 @@ globalThis.__PRISM_READY__ = (async () => {
   async function intoDraft(text) {
     const found = await parseRules(text);
     draft = found.rules.map(({ id, ...r }) => ({ ...r, extra: r.extra || {} }));
-    if (found.name) setName = found.name;
+    if (found.name) draftName = found.name;
     $p('pastebox').hidden = true; $p('ta').value = '';
     drawEditor();
   }
@@ -596,6 +623,7 @@ globalThis.__PRISM_READY__ = (async () => {
 
   window.prismHL = {
     stop() {
+      dead = true;
       stop();
       for (const r of rules) CSS.highlights.delete('prism-' + r.id);
       document.adoptedStyleSheets = document.adoptedStyleSheets.filter((s) => s !== sheet);

@@ -177,7 +177,10 @@ def rules_from_link(text):
     m = re.search(r"[#&]rules=([zj])([A-Za-z0-9_-]+)", text)
     raw = base64.urlsafe_b64decode(m.group(2) + "=" * (-len(m.group(2)) % 4))
     if m.group(1) == "z":
-        raw = zlib.decompress(raw, -15)  # raw deflate, like the browser's CompressionStream('deflate-raw')
+        try:
+            raw = zlib.decompress(raw, -15)  # raw deflate, like the browser's CompressionStream('deflate-raw')
+        except zlib.error as e:
+            raise ValueError(f"that Prism link is damaged or cut short ({e})") from None
     return normalize(json.loads(raw.decode("utf-8")), "Prism link")
 
 
@@ -347,8 +350,13 @@ class PipeTransport:
         a, b = os.pipe()  # us -> browser
         c, d = os.pipe()  # browser -> us
         # Move the child's ends above 10 so the dup2 to 3 and 4 below can never clobber each other
-        to_child = fcntl.fcntl(a, fcntl.F_DUPFD, 10)
-        from_child = fcntl.fcntl(d, fcntl.F_DUPFD, 10)
+        # Close-on-exec, so these copies don't leak into the browser: it gets only fds 3 and 4 (dup2 clears the flag)
+        dupfd = getattr(fcntl, "F_DUPFD_CLOEXEC", None)
+        to_child = fcntl.fcntl(a, dupfd or fcntl.F_DUPFD, 10)
+        from_child = fcntl.fcntl(d, dupfd or fcntl.F_DUPFD, 10)
+        if not dupfd:
+            for fd in (to_child, from_child):
+                fcntl.fcntl(fd, fcntl.F_SETFD, fcntl.fcntl(fd, fcntl.F_GETFD) | fcntl.FD_CLOEXEC)
         os.close(a)
         os.close(d)
 
@@ -407,7 +415,7 @@ class WebSocketTransport:
         key = base64.b64encode(os.urandom(16)).decode()
         # No Origin header: Chromium only checks --remote-allow-origins when one is sent
         path = (u.path or "/") + (f"?{u.query}" if u.query else "")  # a bare ws://host:port has no path
-        self._w.write((f"GET {path} HTTP/1.1\r\nHost: {u.hostname}:{u.port}\r\nUpgrade: websocket\r\n"
+        self._w.write((f"GET {path} HTTP/1.1\r\nHost: {u.hostname}:{u.port or 80}\r\nUpgrade: websocket\r\n"
                        f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
         head = await self._r.readuntil(b"\r\n\r\n")
         if b" 101 " not in head.split(b"\r\n", 1)[0]:
@@ -588,7 +596,10 @@ class Prism:
         if not hits:
             return None
         e = max(hits, key=lambda x: x["net"].prefixlen)  # a /24 inside a /16 is the better answer
-        rule = {"name": e["name"], "pattern": r"(?<![\w.:])" + re.escape(text.strip()) + r"(?![\w:]|\.\d)",
+        # Don't match inside a longer address. For IPv4 a colon next to it is fine (10.0.1.21:443, src:10.0.1.21);
+        # for IPv6 a colon would mean the address goes on
+        edge = ":" if ip.version == 6 else ""
+        rule = {"name": e["name"], "pattern": rf"(?<![\w.{edge}])" + re.escape(text.strip()) + rf"(?![\w{edge}]|\.\d)",
                 "flags": "", "style": e["style"] or "fill", "on": True,
                 "desc": "; ".join(x for x in (e["desc"], f"in {e['net']}") if x), "extra": dict(e["extra"])}
         if e["color"]:
@@ -664,7 +675,8 @@ class Prism:
             return
         moved = target != self.rules_src
         self.added = []  # the editor showed them, so whatever was kept is in the file now
-        self.args.rules = str(target)
+        if moved:  # a new file (from starter, a link or nothing); a folder or pattern spec keeps following exports
+            self.args.rules = str(target)
         self.load_rules_file()  # read back what was written, so every tab gets exactly what's on disk
         log(f"saved {len(data['rules'])} rules to {target}" + (" (now the rules file)" if moved else ""))
         await self.push_rules(notice=f"Saved to {target.name}")
@@ -701,7 +713,8 @@ class Prism:
                                                          "flatten": True, "filter": [{"type": "iframe"}, {"type": "worker"}]}, sid)
             r = await self.cdp.send("Page.addScriptToEvaluateOnNewDocument",
                                     {"source": self.payload(), "worldName": WORLD, "runImmediately": True}, sid)
-            self.sessions[sid]["script"] = r["identifier"]
+            if sid in self.sessions:  # the tab may have closed while we were setting it up
+                self.sessions[sid]["script"] = r["identifier"]
             if self.verbose:
                 log("attached", ti["type"], ti.get("url", "")[:90])
         except (CDPError, asyncio.TimeoutError) as e:
@@ -983,6 +996,26 @@ async def main():
     proc = None  # a browser launched with --port
     if args.attach and args.port is not None:
         sys.exit("Use --attach or --port, not both.")
+    if args.keep_open and args.port is None and not args.attach and not IS_WIN:
+        sys.exit("--keep-open needs --port: a browser on a private pipe closes when Prism does, and nothing could "
+                 "attach to it later. Try --port --keep-open.")
+    # Check the rules and the lookup before starting a browser, so a typo doesn't open (and orphan) a window
+    try:
+        if args.rules and is_link(args.rules):
+            rules_from_link(args.rules)
+        elif args.rules:
+            first = resolve_rules(args.rules)
+            if first is not None:
+                read_rules(first)
+            elif not (Path(os.path.expanduser(args.rules)).is_dir() or glob.has_magic(os.path.expanduser(args.rules))):
+                raise FileNotFoundError("no such file")
+    except (ValueError, OSError) as e:
+        sys.exit(f"{args.rules}: {e}")
+    try:
+        if args.lookup:
+            read_lookup(args.lookup)
+    except (ValueError, OSError) as e:
+        sys.exit(f"{args.lookup}: {e}")
     if args.attach:
         ws = await ws_url(args.attach)
         if not ws:
@@ -1121,8 +1154,13 @@ async def main():
                     prism.load_rules_file()
                     await prism.push_rules()
                 elif cmd in ("rules", "starter") and (rest or cmd == "starter"):
+                    before = (args.rules, prism.rules_src, prism.rules_mtime)
                     args.rules = str(STARTER) if cmd == "starter" else rest.strip().strip('"\'')
-                    used = prism.load_rules_file()
+                    try:
+                        used = prism.load_rules_file()
+                    except Exception:
+                        args.rules, prism.rules_src, prism.rules_mtime = before  # keep the working rules, and their file
+                        raise
                     log("rules:", "Prism link" if used is None else used)
                     await prism.push_rules()
                 elif cmd == "added":

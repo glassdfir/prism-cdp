@@ -143,7 +143,7 @@ Each tab also gets the floating **Prism** control (bottom right): **Rules** open
 - **Leaves nothing behind.** On `quit`, or when you detach from a browser you attached to, Prism stops in every frame and removes its highlights, styles and elements. It also unregisters its scripts and releases every tab.
 - **No network requests, nothing saved.** Rules travel from the controller into each page's memory only.
 - **Frames too.** Cross-origin iframes run in their own processes. Prism attaches to those as they appear, and new tabs are briefly held until the engine is registered, so nothing loads unhighlighted.
-- **Runaway patterns are paused.** Each pattern is first test-run in a background worker. Where a page's CSP blocks that worker, a simpler check pauses patterns with nested unbounded repetition, like `(a+)+`, instead. `status` lists any paused rules.
+- **Runaway patterns are paused.** Each pattern is first test-run in a background worker. Where a page blocks that worker (strict CSPs, and Trusted Types on Microsoft 365), each pattern is timed on the page instead, on small inputs that grow until catastrophic backtracking like `(a+)+$` shows itself. `status` lists any paused rules.
 - `edge://`, `about:`, extension and DevTools pages are skipped.
 
 ## Limits
