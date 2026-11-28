@@ -1,4 +1,4 @@
-# Networks for the Enhance button
+# Example subnet lookup: an address matches the most specific network that contains it
 cidr,name,color,desc,owner
 10.0.0.0/16,Corporate LAN,#94a3b8,All internal ranges,IT
 10.0.1.0/24,Finance VLAN,#f2a93b,Finance workstations,Finance
