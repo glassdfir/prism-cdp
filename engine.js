@@ -233,7 +233,9 @@ globalThis.__PRISM_READY__ = (async () => {
     .chip { width: 10px; height: 10px; border-radius: 3px; flex: none; }
     b { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     .desc, .muted { color: #8b97a8; }
-    .desc { margin-top: 3px; white-space: pre-wrap; }
+    .desc { margin-top: 3px; white-space: pre-wrap; overflow-wrap: anywhere; }
+    a { color: #7fb0ff; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+    a:hover { color: #a9c9ff; }
     .mono { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
     .val { margin-top: 6px; word-break: break-all; white-space: pre-wrap; max-height: 90px; overflow: auto; }
     .groups { margin-top: 4px; display: grid; grid-template-columns: auto 1fr; gap: 1px 8px; font-size: 11.5px; }
@@ -264,6 +266,33 @@ globalThis.__PRISM_READY__ = (async () => {
   let lookupSeq = 0;
 
   const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+  // Notes with links: [text](url) and bare URLs become links, everything else stays escaped text. Only http, https
+  // and mailto links are made, since rules and lookup tables are files people pass around; a javascript: or data:
+  // link stays as plain text.
+  const LINKS = /\[([^\]\n]{1,200})\]\(\s*((?:[^\s()]|\([^\s()]*\))+)\s*\)|\b(?:https?:\/\/|mailto:)[^\s<>"'`]+/gi;
+  function safeUrl(u) {
+    try { const url = new URL(u); return /^(https?|mailto):$/.test(url.protocol) ? url.href : null; } catch (e) { return null; }
+  }
+  function rich(text) {
+    text = String(text);
+    let out = '', last = 0, m;
+    LINKS.lastIndex = 0;
+    while ((m = LINKS.exec(text))) {
+      let whole = m[0], label = m[1], url = m[2];
+      if (label === undefined) {
+        // A bare URL: leave trailing punctuation outside it, and a closing ) unless the URL opened one
+        url = whole.replace(/[.,;:!?'"]+$/, '');
+        while (url.endsWith(')') && (url.match(/\(/g) || []).length < (url.match(/\)/g) || []).length) url = url.slice(0, -1);
+        whole = url; label = url;
+        LINKS.lastIndex = m.index + url.length;
+      }
+      const href = safeUrl(url);
+      if (!href) continue;
+      out += esc(text.slice(last, m.index)) + `<a href="${esc(href)}" title="${esc(href)}" target="_blank" rel="noopener noreferrer">${esc(label)}</a>`;
+      last = m.index + whole.length;
+    }
+    return out + esc(text.slice(last));
+  }
   function context(node, h) {
     // Climb for more text, but never past one message: a list item, an article or a chat item
     let el = node.parentElement;
@@ -309,7 +338,7 @@ globalThis.__PRISM_READY__ = (async () => {
       const info = notes(res);
       items.push(`<div class="enr">
         <div class="enr-head">${res.color ? `<span class="chip" data-bg="${esc(res.color)}"></span>` : ''}<b>${esc(res.name)}</b><span class="enr-src">${esc(res.source)}</span></div>
-        ${keyHint}${info ? `<div class="desc">${esc(info)}</div>` : ''}
+        ${keyHint}${info ? `<div class="desc">${rich(info)}</div>` : ''}
         ${canPin() && !res.auto ? `<div class="enr-act"><button data-pin="${idx}" title="Add a rule for this indicator across every tab">Pin rule</button></div>` : ''}
       </div>`);
     }
@@ -342,7 +371,7 @@ globalThis.__PRISM_READY__ = (async () => {
       }
       return `<div class="hit" data-i="${i}">
         <div class="head"><span class="chip" data-bg="${r.color}"></span><b>${esc(r.name)}</b></div>
-        ${notes(r) ? `<div class="desc">${esc(notes(r))}</div>` : ''}
+        ${notes(r) ? `<div class="desc">${rich(notes(r))}</div>` : ''}
         ${SHOW_MATCH ? `<div class="val mono">${esc(node.data.slice(h.s, h.e))}</div>` : ''}${groups}
         ${cx ? `<div class="ctx mono">${esc(cx.before)}<mark data-bg="rgba(${R},${G},${B},.4)">${esc(cx.match)}</mark>${esc(cx.after)}</div>` : ''}
         <div class="enrich" data-enrich="${i}"></div>
@@ -370,6 +399,15 @@ globalThis.__PRISM_READY__ = (async () => {
   }
   function hide() { host.style.display = 'none'; shown = null; }
   shadow.addEventListener('click', async (e) => {
+    const a = e.target.closest('a[href]');
+    if (a) {
+      // Opened here rather than left to the browser, so a page that handles every click (single-page apps
+      // routing links) can't swallow it or send it somewhere else
+      e.preventDefault(); e.stopPropagation();
+      const href = safeUrl(a.getAttribute('href'));
+      if (href) window.open(href, '_blank', 'noopener,noreferrer');
+      return;
+    }
     const b = e.target.closest('button'); if (!b || !card._data) return;
     if (b.dataset.pin != null) {
       if (!canPin()) return;

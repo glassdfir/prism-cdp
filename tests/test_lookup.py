@@ -555,6 +555,40 @@ class TestEncodings(unittest.TestCase):
             lookup.LookupEngine([str(self.d)]).load()
 
 
+class TestCardLinks(unittest.TestCase):
+    """[text](url) and bare URLs in notes become links on the hover card (2026-12-01)."""
+
+    def rich(self, text):
+        src = (ROOT / "engine.js").read_text(encoding="utf-8")
+        m = re.search(r"  const esc = .*?\n  function rich\(text\) \{.*?\n  \}\n", src, re.S)
+        self.assertIsNotNone(m, "rich() not found in engine.js")
+        res = run_js("(() => {" + m.group(0) + f"console.log(rich({json.dumps(text)})); }})()")
+        if res is None:
+            self.skipTest("no JavaScript runtime (node or jsc)")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return res.stdout.strip()
+
+    def test_markdown_and_bare_links(self):
+        out = self.rich("See [NY Fed](https://www.newyorkfed.org/x) or https://wiki.example/a?b=1&c=2.")
+        self.assertIn('<a href="https://www.newyorkfed.org/x"', out)
+        self.assertIn(">NY Fed</a>", out)
+        self.assertIn('href="https://wiki.example/a?b=1&amp;c=2"', out)
+        self.assertTrue(out.endswith("</a>."))  # the sentence's full stop stays outside the link
+
+    def test_parentheses(self):
+        out = self.rich("[Wiki](https://en.wikipedia.org/wiki/Foo_(bar)) (see https://x.example/y)")
+        self.assertIn('href="https://en.wikipedia.org/wiki/Foo_(bar)"', out)
+        self.assertIn('href="https://x.example/y"', out)
+        self.assertTrue(out.endswith("</a>)"))
+
+    def test_unsafe_links_stay_text(self):
+        out = self.rich('[a](javascript:alert(1)) [b](data:text/html,x) <img src=x onerror=alert(1)>')
+        self.assertNotIn("<a ", out)
+        self.assertNotIn("<img", out)
+        out = self.rich('[x](https://a.example/"onmouseover=alert(1))')
+        self.assertIn('href="https://a.example/%22onmouseover=alert(1)"', out)
+
+
 class TestEngineJS(unittest.TestCase):
     JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
 
