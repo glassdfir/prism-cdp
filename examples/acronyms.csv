@@ -1,0 +1,11 @@
+# Example lookup table that highlights its own keys: whole words, exact case. Hover one for its meaning.
+# name: Acronyms
+# highlight: word, case
+acronym,desc
+AD,Active Directory
+C2,Command and Control
+EDR,Endpoint Detection and Response
+IR,Incident Response
+PoC,Proof of Concept
+POC,Point of Contact
+TTP,Tactics Techniques and Procedures

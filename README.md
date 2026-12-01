@@ -76,13 +76,39 @@ Prism detects how to index each table from its header row:
 | `prefix`, `path`, `regkey`, `registry`, `url_prefix` | Longest-prefix match respecting path/registry separators |
 | `glob`, `wildcard` | Wildcard pattern (`WKS-FIN-*`) |
 | `regex` | Regular expression (a `pattern` column too, when named in `# keys:`) |
-| `event_id`, `mitre`, `port`, `cve`, `sid`, `ioc` | Exact case-insensitive match. Generic columns (`id`, `key`, `value`) are keys only when named in `# keys:`, since exports often use them for something else |
+| `event_id`, `mitre`, `port`, `cve`, `sid`, `ioc`, `acronym`, `term`, `keyword` | Exact case-insensitive match (case-sensitive with `# case: sensitive`). Generic columns (`id`, `key`, `value`) are keys only when named in `# keys:`, since exports often use them for something else |
 
 One CSV can index **multiple key columns** at once (for example, a CMDB or EDR asset export with `hostname,ip,user,name,color,desc,owner,criticality`—hovering either `WKS-01` or `10.0.1.21` surfaces the same row and shows its sibling fields). If a value matches multiple tables (like `assets.csv` and `subnets.csv`), every matching source appears on the hover card ordered by specificity.
 
 - **Pin rule:** Each enrichment entry has a **Pin rule** button that promotes that indicator into a high-priority session rule across every open tab. Pinned rules survive reloads of your rules file, appear in the rules editor (so **Save** writes them to disk), and can be managed with `added` / `added clear`.
-- **Optional directives** in leading `#` comments above the header: `# keys: col1, col2=domain` (custom key columns/types), `# type: domain` (override matcher type), `# only: Event ID` (scope a table to specific rule names), `# name: Assets` (label shown on the card). You can also pass `--lookup file.csv:col1,col2`.
+- **Optional directives** in leading `#` comments above the header: `# keys: col1, col2=domain` (custom key columns/types), `# type: domain` (override matcher type), `# only: Event ID` (scope a table to specific rule names), `# name: Assets` (label shown on the card), `# highlight: word, case` (highlight the table's own keys, below), `# case: sensitive`. You can also pass `--lookup file.csv:col1,col2`.
 - **Live reloads:** Editing, adding, or removing lookup files updates every tab's hover enrichment within a second without re-scanning open pages.
+
+### Lookups that highlight themselves
+
+Usually a lookup only enriches text a rule already highlights. Add `# highlight:` to a table and it also highlights its own keys, so the table is the only file you keep up to date. Good for acronyms, glossaries, watchlists of hostnames or users:
+
+```csv
+# name: Acronyms
+# highlight: word, case
+acronym,desc
+AD,Active Directory
+IR,Incident Response
+PoC,Proof of Concept
+POC,Point of Contact
+```
+
+```sh
+python3 prism_cdp.py --rules my-signatures.csv --lookup examples/acronyms.csv
+```
+
+`AD` and `IR` light up as whole words in exact case, but not inside `ADMIN` or `FIRE`, and not as `ad`. Hover one for its row. Add a row and every tab highlights it within a second.
+
+- **Options** (any order, commas or spaces): `word` (default: whole words only; `AD-joined` still counts) or `any` (anywhere, even inside words); `case` (exact case; without it any case matches); a style, `fill`, `underline` (default), `box` or `text`; and a `#rrggbb` color. `# highlight: off` turns it off.
+- **`case`** also makes the lookup itself case-sensitive, so rows that differ only in case (`PoC`, `POC`) stay apart. It applies to generic keys (`acronym`, `term`, `key`, `ioc`...), prefixes, globs and regexes; domains, hostnames, users, hashes and IPs never depend on case. `# case: sensitive` does the same for a table that doesn't highlight.
+- Domains highlight with their subdomains (`a.b.files.example`), IPs and hostnames as whole values. Networks, globs and regexes are still looked up but can't be spelled out as a highlight, so Prism says how many it skipped.
+- The generated rule is named after the table and runs after your own rules. It isn't shown in the rules editor and **Save** never writes it to your rules file: the table is where it lives. `status` and `lookups` show it. Its hover rows have no **Pin rule** button, since they're already highlighted.
+- `# only:` still works: the table's own rule is always included.
 
 ### Build them in Prism
 
@@ -168,7 +194,7 @@ Each tab also gets the floating **Prism** control (bottom right): **Rules** open
 - `prism_cdp.py` is the controller: launching and attaching, the pipe and WebSocket transports, tab and frame tracking, and live rule reloads.
 - `lookup.py` is the local multi-type lookup engine: CIDR subnets, IPs, domain suffixes, multi-column asset tables, users, hashes, path/registry prefixes, globs, regexes, and exact keys.
 - `examples/case01.prism.json` and `examples/case01.csv` hold the rules from the screenshot, for [Case 01](https://jon.glass/cases/arclight/): `python3 prism_cdp.py --rules examples/case01.prism.json https://jon.glass/cases/arclight/`. The `.prism.json` file also opens in the Prism web app (**Sets → Load rules from a file…**) if you want to edit it there.
-- `examples/subnets.csv`, `examples/assets.csv`, and `examples/domains.csv` are example `--lookup` tables for live hover enrichment and pinning.
+- `examples/subnets.csv`, `examples/assets.csv`, and `examples/domains.csv` are example `--lookup` tables for live hover enrichment and pinning. `examples/acronyms.csv` is one that highlights its own keys.
 - `starter.csv` holds starter DFIR signatures (tooling, URLs, IPs, hashes, paths, registry keys and more). It's also offered by the **Starter rules** button in each tab, and it's a working example of the CSV format.
 - `engine.js` is the highlighter injected into every page, adapted from Prism's.
 

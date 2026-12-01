@@ -9,7 +9,7 @@
  * - Makes no network requests and saves nothing. Rules come from the controller and live in memory only.
  *
  * globalThis.__PRISM_BOOT__ (set by the controller just before this file):
- *   { rules, starter, enabled, ui, lookup (lookup tables are loaded), copy (false = no copy buttons), match (false = no matched text), contextChars (0 = no context on the hover card) }  rules and starter are .prism.json text the controller built from files
+ *   { rules, autoRules (rules lookup tables build from their own keys: run, but never shown in the editor or saved), starter, enabled, ui, lookup (lookup tables are loaded), copy (false = no copy buttons), match (false = no matched text), contextChars (0 = no context on the hover card) }  rules and starter are .prism.json text the controller built from files
  * Source: https://jon.glass/prism/ · MIT © 2026 Jon Glass
  */
 // The run's promise, so the controller can wait for rules to be checked and running before it reports back
@@ -310,7 +310,7 @@ globalThis.__PRISM_READY__ = (async () => {
       items.push(`<div class="enr">
         <div class="enr-head">${res.color ? `<span class="chip" data-bg="${esc(res.color)}"></span>` : ''}<b>${esc(res.name)}</b><span class="enr-src">${esc(res.source)}</span></div>
         ${keyHint}${info ? `<div class="desc">${esc(info)}</div>` : ''}
-        ${canPin() ? `<div class="enr-act"><button data-pin="${idx}" title="Add a rule for this indicator across every tab">Pin rule</button></div>` : ''}
+        ${canPin() && !res.auto ? `<div class="enr-act"><button data-pin="${idx}" title="Add a rule for this indicator across every tab">Pin rule</button></div>` : ''}
       </div>`);
     }
     if (!items.length) return;
@@ -519,19 +519,21 @@ globalThis.__PRISM_READY__ = (async () => {
       drop();
     }
   }
-  let setName = '', all = [];
+  // Rules a lookup table makes from its own keys (`# highlight:`): they run after the rules file's, but the editor
+  // never shows them and Save never writes them, since the lookup table is where they're kept
+  let setName = '', all = [], autoRules = [];
   // Re-running Prism (a rules reload) stops this engine while it may be awaiting a check above; without these,
   // the old run would wake up, compile its old rules and start a second engine in the same frame
   let dead = false, loadSeq = 0;
   async function useRules(found) {
     const mine = ++loadSeq;
-    await checkAll(found.rules, mine);
+    await checkAll(found.rules.concat(autoRules), mine);
     if (dead || mine !== loadSeq) return;
     all = found.rules; setName = found.name;
     stop();
-    compile(all);
+    compile(all.concat(autoRules));
     if (rules.length) start();
-    const paused = all.filter((r) => r.paused);
+    const paused = all.concat(autoRules).filter((r) => r.paused);
     console.info(`[Prism] ${rules.length} rules running${setName ? ` from “${setName}”` : ''}.` + (paused.length ? ` Not running: ${paused.map((r) => `${r.name} (${r.paused})`).join(', ')}` : ''));
     panelCount(total);
   }
@@ -742,7 +744,7 @@ globalThis.__PRISM_READY__ = (async () => {
     load: async (linkOrJson) => useRules(await parseRules(linkOrJson)),
     on() { if (rules.length) start(); panelCount(total); },
     off() { stop(); panelCount(total); },
-    status() { return { url: location.href, top: TOP, on, rules: rules.length, paused: all.filter((r) => r.paused).map((r) => `${r.name} (${r.paused})`), hits: total }; },
+    status() { return { url: location.href, top: TOP, on, rules: rules.length, paused: all.concat(autoRules).filter((r) => r.paused).map((r) => `${r.name} (${r.paused})`), hits: total }; },
     notice,
     _lookupResult(reqId, results) {
       const req = pendingLookups.get(reqId);
@@ -772,8 +774,17 @@ globalThis.__PRISM_READY__ = (async () => {
     },
     get hits() { return total; },
   };
-  if (BOOT.rules) {
-    try { await window.prismHL.load(BOOT.rules); if (!dead && BOOT.enabled === false) window.prismHL.off(); }
+  if (Array.isArray(BOOT.autoRules) && BOOT.autoRules.length) {
+    try {
+      autoRules = (await parseRules(JSON.stringify({ rules: BOOT.autoRules }))).rules
+        .map((r, i) => ({ ...r, id: 'a' + i + r.id, auto: true, color: /^#[0-9a-f]{6}$/i.test(BOOT.autoRules[i].color) ? r.color : PALETTE[(PALETTE.length - 1 - i) % PALETTE.length] }));
+    } catch (e) { console.warn('[Prism] Rules from lookup tables:', e.message); }
+  }
+  if (BOOT.rules || autoRules.length) {
+    try {
+      if (BOOT.rules) await window.prismHL.load(BOOT.rules); else await useRules({ name: '', rules: [] });
+      if (!dead && BOOT.enabled === false) window.prismHL.off();
+    }
     catch (e) { console.warn('[Prism] Rules from the controller:', e.message); }
   } else panelCount(0);
   if (!dead && BOOT.notice && SHOW_UI) notice(BOOT.notice);

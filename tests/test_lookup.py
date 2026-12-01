@@ -355,6 +355,157 @@ class TestReviewThree(unittest.TestCase):
         self.assertEqual(len(prism.added), 1)
 
 
+def run_js(script):
+    """Run a JavaScript snippet with node or JavaScriptCore; None when neither is available."""
+    node = shutil.which("node")
+    jsc = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
+    if node:
+        return subprocess.run([node, "-e", script], capture_output=True, text=True)
+    if jsc.exists():
+        return subprocess.run([str(jsc), "-e", script.replace("console.log", "print")], capture_output=True, text=True)
+    return None
+
+
+class TestHighlightDirective(unittest.TestCase):
+    """`# highlight:` makes a lookup table highlight its own keys (2026-12-01)."""
+
+    def setUp(self):
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def write(self, name, text):
+        p = Path(self.d) / name
+        p.write_text(text, encoding="utf-8")
+        return p
+
+    def js_matches(self, rule, text):
+        script = (f"const re = new RegExp({json.dumps(rule['pattern'])}, {json.dumps(rule['flags'] + 'g')});"
+                  f"console.log(JSON.stringify([...{json.dumps(text)}.matchAll(re)].map((m) => m[0])));")
+        res = run_js(script)
+        if res is None:
+            self.skipTest("no JavaScript runtime (node or jsc)")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        return json.loads(res.stdout.strip().splitlines()[-1])
+
+    def test_acronyms_whole_word_and_case(self):
+        t = lookup.LookupTable(ROOT / "examples" / "acronyms.csv")
+        self.assertEqual(t.name, "Acronyms")
+        self.assertTrue(t.case_sensitive)
+        rules = t.highlight_rules()
+        self.assertEqual(len(rules), 1)
+        self.assertEqual(rules[0]["flags"], "")
+        self.assertEqual(rules[0]["name"], "Acronyms")
+        text = "The AD team (IR) saw ADMIN, FIRE, read, ad, AD-joined hosts, EDR alerts, PoC and POC but not poc, C2 not C2C."
+        self.assertEqual(self.js_matches(rules[0], text), ["AD", "IR", "AD", "EDR", "PoC", "POC", "C2"])
+
+    def test_case_sensitive_lookup_keeps_rows_apart(self):
+        t = lookup.LookupTable(ROOT / "examples" / "acronyms.csv")
+        self.assertEqual(t.query(["PoC"])["desc"], "Proof of Concept")
+        self.assertEqual(t.query(["POC"])["desc"], "Point of Contact")
+        self.assertIsNone(t.query(["poc"]))
+        self.assertIsNone(t.query(["ad"]))
+        hit = t.query(["AD"])
+        self.assertTrue(hit["case"])
+        self.assertTrue(hit["auto"])
+        self.assertEqual(lookup.make_pin_rule("AD", hit)["flags"], "")
+
+    def test_longer_key_wins(self):
+        p = self.write("a.csv", "# highlight: yes\nterm,desc\nED,short\nEDR,long\n")
+        rule = lookup.LookupTable(p).highlight_rules()[0]
+        self.assertEqual(rule["flags"], "i")  # no `case`: any case, like every other lookup
+        self.assertEqual(self.js_matches(rule, "EDR ED edr"), ["EDR", "ED", "edr"])
+
+    def test_any_bounds_style_and_color(self):
+        p = self.write("a.csv", "# highlight: any, fill, #A78BFA\nkeyword\nmimi\n")
+        rule = lookup.LookupTable(p).highlight_rules()[0]
+        self.assertEqual((rule["style"], rule["color"]), ("fill", "#a78bfa"))
+        self.assertEqual(self.js_matches(rule, "mimikatz"), ["mimi"])
+
+    def test_domains_hosts_and_ips(self):
+        p = self.write("a.csv", "# highlight: on\nhostname,ip,desc\nWKS-01,10.0.1.21,laptop\n")
+        rule = lookup.LookupTable(p).highlight_rules()[0]
+        self.assertEqual(self.js_matches(rule, "wks-01 PRE-WKS-01 WKS-012 10.0.1.21:443 110.0.1.21 10.0.1.215"),
+                         ["wks-01", "10.0.1.21"])
+        p = self.write("d.csv", "# highlight: on\ndomain\nfiles.example\n")
+        t = lookup.LookupTable(p)
+        rule = t.highlight_rules()[0]
+        found = self.js_matches(rule, "get a.b.files.example/x then files.example. not files.example.com or myfiles.example")
+        self.assertEqual(found, ["a.b.files.example", "files.example"])
+        self.assertEqual(t.query(["a.b.files.example"])["matchedKey"], "files.example")
+
+    def test_mixed_case_and_any_case_keys_split_into_two_rules(self):
+        p = self.write("a.csv", "# highlight: case\nterm,domain\nPoC,files.example\n")
+        rules = lookup.LookupTable(p).highlight_rules()
+        self.assertEqual([r["flags"] for r in rules], ["", "i"])
+
+    def test_networks_globs_regexes_are_looked_up_but_not_highlighted(self):
+        warnings = []
+        p = self.write("a.csv", "# highlight: on\ncidr,glob\n10.0.0.0/8,WKS-*\n")
+        t = lookup.LookupTable(p, warn=warnings.append)
+        self.assertEqual(t.highlight_rules(), [])
+        self.assertEqual(t.highlight_skipped, 2)
+        self.assertTrue(any("not highlighted" in w for w in warnings))
+
+    def test_case_directive_without_highlight(self):
+        p = self.write("a.csv", "# case: sensitive\n# keys: key\nkey,desc\nPoC,proof\n")
+        t = lookup.LookupTable(p)
+        self.assertEqual(t.highlight_rules(), [])
+        self.assertIsNotNone(t.query(["PoC"]))
+        self.assertIsNone(t.query(["POC"]))
+        self.assertFalse(t.query(["PoC"])["auto"])
+
+    def test_only_scope_includes_its_own_rule(self):
+        p = self.write("a.csv", "# name: Acr\n# only: Other rule\n# highlight: yes\nterm\nAD\n")
+        t = lookup.LookupTable(p)
+        self.assertIsNotNone(t.query(["AD"], rule_name="Acr"))
+        self.assertIsNotNone(t.query(["AD"], rule_name="Other rule"))
+        self.assertIsNone(t.query(["AD"], rule_name="Something else"))
+
+    def test_bad_options(self):
+        with self.assertRaises(ValueError):
+            lookup.LookupTable(self.write("a.csv", "# highlight: sparkle\nterm\nAD\n"))
+        with self.assertRaises(ValueError):
+            lookup.LookupTable(self.write("b.csv", "# case: maybe\nterm\nAD\n"))
+        self.assertEqual(lookup.LookupTable(self.write("c.csv", "# highlight: off\nterm\nAD\n")).highlight_rules(), [])
+
+    def test_controller_sends_and_reloads_generated_rules(self):
+        sent = []
+
+        class FakeCDP:
+            async def send(self, method, params=None, session=None, timeout=20):
+                sent.append((method, params, session))
+                return {"result": {"value": True}, "identifier": "sc1"}
+
+        acr = self.write("acr.csv", "# name: Acronyms\n# highlight: case\nterm,desc\nAD,Active Directory\n")
+        args = SimpleNamespace(off=False, verbose=False, rules=None, no_ui=False, context=0,
+                               no_copy=False, no_match=False, lookup=[str(acr)])
+        prism = prism_cdp.Prism(FakeCDP(), args)
+        prism.load_lookups(quiet=True)
+        boot = json.loads(re.match(r"globalThis.__PRISM_BOOT__ = (.*?);\n", prism.payload()).group(1))
+        self.assertEqual([r["name"] for r in boot["autoRules"]], ["Acronyms"])
+        self.assertIsNone(boot["rules"])  # never mixed into the editable rules, so Save can't write them out
+        prism.sessions["s1"] = {"target": {}, "script": None}
+        prism.contexts[("s1", 1)] = "f1"
+
+        async def run():
+            # A new row changes the generated rule: every tab re-runs with it
+            had, before = bool(prism.lookups), prism.auto_rules()
+            acr.write_text(acr.read_text() + "IR,Incident Response\n", encoding="utf-8")
+            prism.load_lookups(quiet=True)
+            await prism.lookups_changed(had, before)
+            self.assertTrue(any(m == "Page.addScriptToEvaluateOnNewDocument" for m, _, _ in sent))
+            self.assertTrue(any("IR" in (p or {}).get("expression", "") for _, p, _ in sent))
+            # Only a description changed: the rule is the same, so tabs just drop their hover cache
+            sent.clear()
+            had, before = bool(prism.lookups), prism.auto_rules()
+            acr.write_text(acr.read_text().replace("Incident Response", "Incident Handling"), encoding="utf-8")
+            prism.load_lookups(quiet=True)
+            await prism.lookups_changed(had, before)
+            self.assertEqual([p["expression"] for _, p, _ in sent], ["globalThis.prismHL && prismHL._setLookup(true)"])
+
+        asyncio.run(run())
+
+
 class TestEngineJS(unittest.TestCase):
     JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
 
@@ -371,7 +522,8 @@ class TestEngineJS(unittest.TestCase):
         self.assertIsNotNone(m, "stallsHere() not found in engine.js")
         starter_rules = json.loads(prism_cdp.read_rules(ROOT / "starter.csv"))["rules"]
         case_rules = json.loads(prism_cdp.read_rules(ROOT / "examples" / "case01.csv"))["rules"]
-        safe = [(r["pattern"], r["flags"]) for r in starter_rules + case_rules]
+        auto_rules = lookup.LookupTable(ROOT / "examples" / "acronyms.csv").highlight_rules()
+        safe = [(r["pattern"], r["flags"]) for r in starter_rules + case_rules + auto_rules]
         script = (
             "const performance = { now: () => Date.now() };\n"
             + m.group(0)

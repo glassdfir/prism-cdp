@@ -51,6 +51,8 @@ KEY_TYPE_ALIASES = {
     "asn": ("exact", "exact"), "cve": ("exact", "exact"), "key": ("exact", "exact"),
     "value": ("exact", "exact"), "indicator": ("exact", "exact"), "ioc": ("exact", "exact"),
     "id": ("exact", "exact"),
+    "acronym": ("exact", "exact"), "abbreviation": ("exact", "exact"), "abbrev": ("exact", "exact"),
+    "term": ("exact", "exact"), "keyword": ("exact", "exact"), "phrase": ("exact", "exact"),
 }
 
 # Headers that often hold something else in an export (a row ID, a street address, a rules file's
@@ -74,6 +76,14 @@ _HASH_RE = re.compile(r"^[0-9a-f]{32}$|^[0-9a-f]{40}$|^[0-9a-f]{64}$|^[0-9a-f]{1
 _URL_RE = re.compile(r"^(?:https?|ftp)://", re.I)
 # "# Finance, HR subnets" between rows is a note even though it has commas; "#ef5b5b,10.0.1.0/24" is data
 _COMMENT_RE = re.compile(r"^\s*#(?:\s|#|$)")
+# `# highlight:` options. A table with this directive also becomes a rule of its own, built from its keys.
+HIGHLIGHT_ON = {"yes", "on", "true", "1"}
+HIGHLIGHT_OFF = {"no", "off", "false", "0", "none"}
+# Kinds whose values are written into a generated rule. Networks, globs and regexes describe many values, not one.
+LITERAL_KINDS = {"exact", "host", "user", "hash", "ip", "domain", "prefix"}
+# Kinds that `case` makes case-sensitive. Domains, hosts, users, hashes and IPs never depend on case.
+CASED_KINDS = {"exact", "prefix", "glob", "regex"}
+MAX_HIGHLIGHT_VALUES = 20000
 # A path or URL prefix ends at one of these, so "https://x.com/login" covers "https://x.com/login?id=1"
 PREFIX_SEPS = "\\/:?#"
 
@@ -248,10 +258,51 @@ def _parse_directives(lines):
     directives = {}
     for line in lines:
         body = line.lstrip()[1:].strip()
-        m = re.match(r"^(keys|type|only|name)\s*:\s*(.+)$", body, flags=re.I)
+        m = re.match(r"^(keys|type|only|name|highlight|case)\s*:\s*(.+)$", body, flags=re.I)
         if m:
             directives[m.group(1).lower()] = m.group(2).strip()
     return directives
+
+
+def _parse_highlight(spec):
+    """'# highlight: word, case, underline, #a78bfa' -> {"bounds", "case", "style", "color"}, or None for 'no'."""
+    out = {"bounds": "word", "case": False, "style": "underline", "color": ""}
+    tokens = [t for t in re.split(r"[\s,]+", spec.strip().lower()) if t]
+    if not tokens or tokens == ["no"] or set(tokens) <= HIGHLIGHT_OFF:
+        return None
+    for t in tokens:
+        if t in HIGHLIGHT_ON:
+            continue
+        if t in ("word", "words", "whole"):
+            out["bounds"] = "word"
+        elif t in ("any", "anywhere", "substring"):
+            out["bounds"] = "any"
+        elif t in ("case", "cased", "case-sensitive", "sensitive", "exact-case"):
+            out["case"] = True
+        elif t in ("nocase", "ignorecase", "insensitive", "any-case"):
+            out["case"] = False
+        elif t in STYLES:
+            out["style"] = t
+        elif re.fullmatch(r"#[0-9a-f]{6}", t):
+            out["color"] = t
+        else:
+            raise ValueError(f"unknown # highlight: option {t!r} (use word or any, case, a style "
+                             f"({', '.join(STYLES)}) and a #rrggbb color)")
+    return out
+
+
+def _case_directive(spec):
+    t = spec.strip().lower()
+    if t in ("sensitive", "case-sensitive", "yes", "on", "true", "exact"):
+        return True
+    if t in ("insensitive", "case-insensitive", "ignore", "no", "off", "false"):
+        return False
+    raise ValueError(f"unknown # case: {spec.strip()!r} (use sensitive or insensitive)")
+
+
+def _alternation(values):
+    """Escaped literals, longest first so a longer key wins over one it starts with (EDR before ED)."""
+    return "|".join(_js_escape(v) for v in sorted(set(values), key=lambda v: (-len(v), v)))
 
 
 class LookupTable:
@@ -263,6 +314,10 @@ class LookupTable:
         self.only = None  # optional set of lowercased rule names
         self.key_specs = []  # [(col_name, matcher_type, key_kind), ...]
         self.count = 0
+        self.case_sensitive = False  # `# case: sensitive`, or `case` in `# highlight:`: generic keys, prefixes, globs, regexes
+        self.highlight = None  # `# highlight:` options: the table also becomes a rule built from its keys
+        self.highlight_skipped = 0  # networks, globs and regexes a generated rule can't spell out
+        self._literals = []  # [(key_kind, value), ...] for the generated rule
 
         # Indexes
         self._cidrs = {4: {}, 6: {}}  # version -> {plen: {net_int: (entry, cidr_str, col)}}
@@ -309,6 +364,16 @@ class LookupTable:
             self.name = directives["name"]
         if "only" in directives:
             self.only = {x.strip().lower() for x in directives["only"].split(",") if x.strip()}
+        if "highlight" in directives:
+            self.highlight = _parse_highlight(directives["highlight"])
+            if self.highlight:
+                self.case_sensitive = self.highlight["case"]
+        if "case" in directives:
+            self.case_sensitive = _case_directive(directives["case"])
+            if self.highlight:
+                self.highlight["case"] = self.case_sensitive
+        if self.highlight and self.only is not None:
+            self.only.add(self.name.strip().lower())  # its own rule's hits always get its rows
 
         override_type = None
         if "type" in directives:
@@ -412,6 +477,13 @@ class LookupTable:
 
         self._prefixes.sort(key=lambda x: len(x[0]), reverse=True)
         self._globs.sort(key=lambda x: x[1], reverse=True)
+        if self.highlight and warn:
+            if self.highlight_skipped:
+                warn(f"{p.name}: {self.highlight_skipped} network, glob or regex key"
+                     f"{'s' if self.highlight_skipped != 1 else ''} can't be spelled out in a rule, so "
+                     f"{'they are' if self.highlight_skipped != 1 else 'it is'} looked up but not highlighted")
+            if len(set(self._literals)) > MAX_HIGHLIGHT_VALUES:
+                warn(f"{p.name}: only the first {MAX_HIGHLIGHT_VALUES} keys are highlighted")
 
     @staticmethod
     def _mostly_ips(i, rows):
@@ -436,6 +508,7 @@ class LookupTable:
                     warn(f"{self.path.name} line {line_num}: {raw_val!r} isn't a network; skipped")
                 return False
             self._cidrs[net.version].setdefault(net.prefixlen, {})[int(net.network_address)] = (entry, str(net), col)
+            self.highlight_skipped += 1
             return True
 
         if mtype == "ip":
@@ -445,6 +518,7 @@ class LookupTable:
                     warn(f"{self.path.name} line {line_num}: {raw_val!r} isn't an IP address; skipped")
                 return False
             self._ips[ip.version][int(ip)] = (entry, str(ip), col)
+            self._literals.append(("ip", raw_val.strip()))
             return True
 
         if mtype == "domain":
@@ -454,38 +528,93 @@ class LookupTable:
                     warn(f"{self.path.name} line {line_num}: {raw_val!r} isn't a domain; skipped")
                 return False
             self._domains[dom] = (entry, raw_val.strip(), col)
+            self._literals.append(("domain", dom))
             return True
 
         if mtype == "exact":
-            val = raw_val.strip().lower()
+            val = raw_val.strip() if self._cased(kind) else raw_val.strip().lower()
             if kind == "hash" and not _HASH_RE.match(val):
                 if warn:
                     warn(f"{self.path.name} line {line_num}: {raw_val!r} doesn't look like a hex hash; skipped")
                 return False
             self._exact.setdefault(kind, {})[val] = (entry, raw_val.strip(), col)
+            self._literals.append((kind, raw_val.strip()))
             return True
 
         if mtype == "prefix":
-            self._prefixes.append((raw_val.strip().lower(), raw_val.strip(), entry, col))
+            pref = raw_val.strip()
+            self._prefixes.append((pref if self._cased("prefix") else pref.lower(), pref, entry, col))
+            self._literals.append(("prefix", pref))
             return True
 
         if mtype == "glob":
             pat = raw_val.strip()
             lit_len = len(re.sub(r"[*?\[\]]", "", pat))
-            self._globs.append((re.compile(fnmatch.translate(pat), re.I), lit_len, pat, entry, col))
+            self._globs.append((re.compile(fnmatch.translate(pat), 0 if self._cased("glob") else re.I), lit_len, pat, entry, col))
+            self.highlight_skipped += 1
             return True
 
         if mtype == "regex":
             try:
-                rx = re.compile(raw_val, re.I)
+                rx = re.compile(raw_val, 0 if self._cased("regex") else re.I)
             except re.error as e:
                 if warn:
                     warn(f"{self.path.name} line {line_num}: invalid regex {raw_val!r} ({e}); skipped")
                 return False
             self._regexes.append((rx, raw_val, entry, col))
+            self.highlight_skipped += 1
             return True
 
         return False
+
+    def _cased(self, kind):
+        return self.case_sensitive and kind in CASED_KINDS
+
+    def highlight_rules(self):
+        """The rules `# highlight:` asks for: one pattern matching every key in the table, so the list of keys is the
+        only thing to maintain. Keys that depend on case go in a rule without the i flag; the rest, in one with it."""
+        if not self.highlight or not self._literals:
+            return []
+        hl, word = self.highlight, self.highlight["bounds"] == "word"
+        groups = {}  # flags -> {"plain": {(lead, trail): [values]}, "domain": [values]}
+        seen = set()
+        for kind, val in self._literals:
+            if not val or (kind, val) in seen:
+                continue
+            seen.add((kind, val))
+            if len(seen) > MAX_HIGHLIGHT_VALUES:
+                break
+            flags = "" if self._cased(kind) else "i"
+            g = groups.setdefault(flags, {"plain": {}, "domain": []})
+            if kind == "domain" and word:
+                g["domain"].append(val)
+                continue
+            lead = trail = ""
+            if word:
+                # Generic keys (acronyms, IDs) end at a hyphen, so "AD-joined" still shows AD; a hostname, user or
+                # hash doesn't, so WKS-01 isn't found inside PRE-WKS-01
+                wc = r"\w" if kind in ("exact", "prefix", "ip") else r"[\w-]"
+                if re.match(r"\w", val[0]):
+                    lead = r"(?<!" + (r"[\w.]" if kind == "ip" else wc) + r")"
+                if re.match(r"\w", val[-1]) and kind != "prefix":  # a prefix runs on into the rest of the path
+                    trail = r"(?!" + wc + r")" if kind != "ip" else r"(?![\w]|\.\d)"
+            g["plain"].setdefault((lead, trail), []).append(val)
+        rules = []
+        for flags in sorted(groups, key=lambda f: f != ""):  # the case-sensitive rule first
+            g, parts = groups[flags], []
+            for (lead, trail), vals in sorted(groups[flags]["plain"].items()):
+                parts.append(f"{lead}(?:{_alternation(vals)}){trail}")
+            if g["domain"]:
+                # The whole hostname, subdomains included, so the hover finds its longest-suffix row
+                parts.append(r"(?<![\w.-])(?:[\w-]+\.)*(?:" + _alternation(g["domain"]) + r")(?![\w-]|\.[\w-])")
+            if not parts:
+                continue
+            rule = {"name": self.name, "pattern": parts[0] if len(parts) == 1 else "(?:" + "|".join(parts) + ")",
+                    "flags": flags, "style": hl["style"], "desc": "", "on": True}
+            if hl["color"]:
+                rule["color"] = hl["color"]
+            rules.append(rule)
+        return rules
 
     def _build_hit(self, entry, kind, matched_key, matched_col, cand_raw, detail_score):
         extra = {}
@@ -505,6 +634,8 @@ class LookupTable:
             "style": entry["style"],
             "desc": entry["desc"],
             "extra": extra,
+            "case": self._cased(kind),  # pin it without the i flag
+            "auto": bool(self.highlight),  # the table already highlights it: nothing to pin
             "_rank": (KIND_RANK.get(kind, 9), -detail_score),
         }
 
@@ -560,7 +691,7 @@ class LookupTable:
                             consider(self._build_hit(entry, "user", raw_k, col, cand, len(uc) + (100 if i == 0 else 0)))
                             break
                 if "exact" in self._exact:
-                    key = cand.strip().lower()
+                    key = cand.strip() if self._cased("exact") else cand.strip().lower()
                     if key in self._exact["exact"]:
                         entry, raw_k, col = self._exact["exact"][key]
                         consider(self._build_hit(entry, "exact", raw_k, col, cand, len(key)))
@@ -579,7 +710,7 @@ class LookupTable:
 
             # 4. Prefix longest-prefix
             if self._prefixes:
-                cl = cand.strip().lower()
+                cl = cand.strip() if self._cased("prefix") else cand.strip().lower()
                 for pref_l, raw_k, entry, col in self._prefixes:
                     if cl.startswith(pref_l):
                         # Respect separator boundaries unless the prefix itself ends on a separator
@@ -608,7 +739,14 @@ class LookupTable:
     def summary(self):
         kinds = ", ".join(f"{col}:{kind}" for col, _, kind in self.key_specs)
         scope = f", only {', '.join(sorted(self.only))}" if self.only else ""
-        return f"{self.name} ({self.count} rows; {kinds}{scope})"
+        hl = ""
+        if self.highlight:
+            hl = f", highlights its keys ({self.highlight['bounds']}, {'case-sensitive' if self.case_sensitive else 'any case'})"
+            if self.highlight_skipped:
+                hl += f", {self.highlight_skipped} network/glob/regex keys not highlighted"
+        elif self.case_sensitive:
+            hl = ", case-sensitive"
+        return f"{self.name} ({self.count} rows; {kinds}{scope}{hl})"
 
 
 def build_candidates(match_text, groups=None):
@@ -641,7 +779,7 @@ def make_pin_rule(match_text, result):
     """Build a Prism rule dict for pinning a lookup hit across all tabs."""
     raw = (result.get("matchedValue") or match_text or "").strip()
     kind = result.get("kind", "exact")
-    flags = "i"
+    flags = "" if result.get("case") else "i"
 
     if kind in ("ip", "cidr"):
         ip = extract_ip(raw)
@@ -789,3 +927,7 @@ class LookupEngine:
 
     def total_entries(self):
         return sum(t.count for t in self.tables)
+
+    def highlight_rules(self):
+        """Rules generated by tables with `# highlight:`, in table order."""
+        return [r for t in self.tables for r in t.highlight_rules()]
