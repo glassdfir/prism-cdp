@@ -563,7 +563,8 @@ class Prism:
             total = self.lookups.total_entries()
             names = ", ".join(t.name for t in tables)
             log(f"lookup: {len(tables)} table{'s' if len(tables) != 1 else ''} ({total} entries)"
-                + (f": {names}" if names else ""))
+                + (f": {names}" if names else "")
+                + (f"; {len(self.lookups.errors)} with problems, see above" if self.lookups.errors else ""))
 
     async def tell(self, sid, cid, text, bad=False):
         try:

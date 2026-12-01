@@ -871,6 +871,7 @@ class LookupEngine:
     def __init__(self, specs=None):
         self.specs = list(specs or [])
         self.tables = []
+        self.errors = []  # files skipped (or kept at their last good version) on the last load
         self._mtimes = {}  # Path -> mtime
 
     def __bool__(self):
@@ -900,19 +901,30 @@ class LookupEngine:
         return resolved
 
     def load(self, warn=None):
-        """Load all configured lookup files. Raises OSError/ValueError on invalid specs."""
+        """Load all configured lookup files. A file that can't be read or parsed is skipped with a warning (or, if it
+        loaded before, its last good version is kept) so one bad table never switches off the rest; its problem is
+        in self.errors. A path that doesn't exist at all still raises OSError: that's a typo in the command."""
         resolved = self.resolve()
-        tables = []
-        mtimes = {}
+        before = {t.path: t for t in self.tables}
+        tables, mtimes, errors = [], {}, []
         for path, explicit_keys in resolved:
             mtimes[path] = path.stat().st_mtime
             try:
                 tables.append(LookupTable(path, explicit_keys=explicit_keys, warn=warn))
-            except (ValueError, csv.Error) as e:
+            except (ValueError, csv.Error, OSError) as e:
                 msg = str(e)
-                raise ValueError(msg if msg.startswith(path.name + ":") else f"{path.name}: {msg}") from None
+                msg = msg if msg.startswith(path.name + ":") else f"{path.name}: {msg}"
+                if path in before:
+                    tables.append(before[path])
+                    msg += " (still using the last version that loaded)"
+                else:
+                    msg += " (skipped)"
+                errors.append(msg)
+                if warn:
+                    warn(msg)
         self.tables = tables
         self._mtimes = mtimes
+        self.errors = errors
         return self.tables
 
     def needs_reload(self):

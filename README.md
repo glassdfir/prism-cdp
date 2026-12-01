@@ -84,6 +84,7 @@ One CSV can index **multiple key columns** at once (for example, a CMDB or EDR a
 - **Pin rule:** Each enrichment entry has a **Pin rule** button that promotes that indicator into a high-priority session rule across every open tab. Pinned rules survive reloads of your rules file, appear in the rules editor (so **Save** writes them to disk), and can be managed with `added` / `added clear`.
 - **Optional directives** in leading `#` comments above the header: `# keys: col1, col2=domain` (custom key columns/types), `# type: domain` (override matcher type), `# only: Event ID` (scope a table to specific rule names), `# name: Assets` (label shown on the card), `# highlight: word, case` (highlight the table's own keys, below), `# case: sensitive`. You can also pass `--lookup file.csv:col1,col2`.
 - **Live reloads:** Editing, adding, or removing lookup files updates every tab's hover enrichment within a second without re-scanning open pages.
+- **One bad file doesn't stop the rest.** If a table can't be read (no key column, a typo in a `#` line), Prism says which file and why and loads the others. If it was working before, it keeps using the last version that loaded until you fix it.
 
 ### Lookups that highlight themselves
 

@@ -548,11 +548,37 @@ class TestEncodings(unittest.TestCase):
         self.assertTrue(t.case_sensitive)
         self.assertEqual(t.highlight_rules()[0]["name"], "Acronyms")
 
-    def test_errors_name_the_file(self):
-        (self.d / "good.csv").write_text("term\nAD\n", encoding="utf-8")
-        (self.d / "bad.csv").write_text("nothing,useful\n1,2\n", encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, r"^bad\.csv: "):
-            lookup.LookupEngine([str(self.d)]).load()
+    def test_one_bad_file_does_not_switch_off_the_rest(self):
+        good, bad = self.d / "good.csv", self.d / "bad.csv"
+        good.write_text("term\nAD\n", encoding="utf-8")
+        bad.write_text("nothing,useful\n1,2\n", encoding="utf-8")
+        warnings = []
+        eng = lookup.LookupEngine([str(self.d)])
+        eng.load(warn=warnings.append)
+        self.assertEqual([t.path.name for t in eng.tables], ["good.csv"])
+        self.assertTrue(eng.lookup("AD"))
+        self.assertEqual(len(eng.errors), 1)
+        self.assertRegex(eng.errors[0], r"^bad\.csv: .*\(skipped\)$")
+        self.assertEqual(warnings, eng.errors)
+        # Fixing the file brings it in on the next load
+        bad.write_text("term,desc\nIR,Incident Response\n", encoding="utf-8")
+        eng.load()
+        self.assertEqual(eng.errors, [])
+        self.assertTrue(eng.lookup("IR"))
+
+    def test_a_table_that_breaks_keeps_its_last_good_version(self):
+        p = self.d / "acr.csv"
+        p.write_text("term,desc\nAD,Active Directory\n", encoding="utf-8")
+        eng = lookup.LookupEngine([str(p)])
+        eng.load()
+        p.write_text("# highlight: sparkle\nterm\nAD\n", encoding="utf-8")  # a typo while editing
+        eng.load()
+        self.assertIn("still using the last version", eng.errors[0])
+        self.assertEqual(eng.lookup("AD")[0]["desc"], "Active Directory")
+
+    def test_a_missing_path_is_still_an_error(self):
+        with self.assertRaises(OSError):
+            lookup.LookupEngine([str(self.d / "nope.csv")]).load()
 
 
 class TestCardLinks(unittest.TestCase):
