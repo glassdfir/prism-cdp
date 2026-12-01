@@ -285,7 +285,8 @@ def _parse_directives(lines):
         body = line.lstrip()[1:].strip()
         m = re.match(r"^(keys|type|only|name|highlight|case)\s*:\s*(.+)$", body, flags=re.I)
         if m:
-            directives[m.group(1).lower()] = m.group(2).strip()
+            # Excel pads every row to the header's width, so "# name: Acronyms" comes back as "# name: Acronyms,,"
+            directives[m.group(1).lower()] = m.group(2).strip().rstrip(",\t ").strip()
     return directives
 
 

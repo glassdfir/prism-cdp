@@ -539,6 +539,15 @@ class TestEncodings(unittest.TestCase):
         rules = json.loads(prism_cdp.read_rules(p))["rules"]
         self.assertEqual(rules[0]["desc"], "Jon\u2019s rule")
 
+    def test_excel_padded_directives(self):
+        p = self.d / "acr.csv"
+        p.write_bytes(b"# name: Acronyms,,\r\n# highlight: word, case,,\r\n# only: Acronyms,Other,\r\nacronym,desc,owner\r\nAD,Active Directory,IT\r\n")
+        t = lookup.LookupTable(p)
+        self.assertEqual(t.name, "Acronyms")
+        self.assertEqual(t.only, {"acronyms", "other"})
+        self.assertTrue(t.case_sensitive)
+        self.assertEqual(t.highlight_rules()[0]["name"], "Acronyms")
+
     def test_errors_name_the_file(self):
         (self.d / "good.csv").write_text("term\nAD\n", encoding="utf-8")
         (self.d / "bad.csv").write_text("nothing,useful\n1,2\n", encoding="utf-8")
