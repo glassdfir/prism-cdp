@@ -506,6 +506,46 @@ class TestHighlightDirective(unittest.TestCase):
         asyncio.run(run())
 
 
+class TestEncodings(unittest.TestCase):
+    """Files saved by Excel on Windows (2026-12-01): 0x92 is a curly apostrophe in Windows-1252, not UTF-8."""
+
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d)
+
+    def test_windows_1252_lookup(self):
+        p = self.d / "people.csv"
+        p.write_bytes("user,desc\r\nvpenn,Virginia Penn\u2019s laptop\r\n".encode("cp1252"))
+        warnings = []
+        t = lookup.LookupTable(p, warn=warnings.append)
+        self.assertEqual(t.query(["vpenn"])["desc"], "Virginia Penn\u2019s laptop")
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("people.csv", warnings[0])
+        self.assertIn("0x92", warnings[0])
+        self.assertIn("line 2", warnings[0])
+
+    def test_utf16_and_utf8_bom(self):
+        for enc in ("utf-16", "utf-8-sig"):
+            p = self.d / f"t-{enc}.csv"
+            p.write_text("term,desc\nAD,Active Directory \u2014 \u00e9\n", encoding=enc)
+            warnings = []
+            t = lookup.LookupTable(p, warn=warnings.append)
+            self.assertEqual(t.query(["AD"])["desc"], "Active Directory \u2014 \u00e9")
+            self.assertEqual(warnings, [])
+
+    def test_windows_1252_rules_file(self):
+        p = self.d / "rules.csv"
+        p.write_bytes('name,pattern,desc\r\nAD,\\bAD\\b,Jon\u2019s rule\r\n'.encode("cp1252"))
+        rules = json.loads(prism_cdp.read_rules(p))["rules"]
+        self.assertEqual(rules[0]["desc"], "Jon\u2019s rule")
+
+    def test_errors_name_the_file(self):
+        (self.d / "good.csv").write_text("term\nAD\n", encoding="utf-8")
+        (self.d / "bad.csv").write_text("nothing,useful\n1,2\n", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, r"^bad\.csv: "):
+            lookup.LookupEngine([str(self.d)]).load()
+
+
 class TestEngineJS(unittest.TestCase):
     JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
 

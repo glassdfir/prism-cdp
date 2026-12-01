@@ -48,7 +48,7 @@ IS_WIN = os.name == "nt"
 if not IS_WIN:
     import fcntl  # pipe mode only
 
-from lookup import LookupEngine, make_pin_rule
+from lookup import LookupEngine, make_pin_rule, read_text
 
 HERE = Path(__file__).resolve().parent
 ENGINE = HERE / "engine.js"
@@ -97,7 +97,7 @@ def csv_rules(path, warn=None):
     """Rules from a CSV (or .tsv) file: a header row with at least a pattern column, then one rule per row.
     Patterns are written exactly as in a regex tester: no JSON escaping, quote the cell if it contains a comma."""
     p = Path(path)
-    with open(p, newline="", encoding="utf-8-sig") as f:  # -sig: Excel's byte-order mark
+    with io.StringIO(read_text(p, warn), newline="") as f:  # UTF-8, UTF-16 or Excel's Windows-1252
         reader = csv.reader(f, delimiter="\t" if p.suffix.lower() == ".tsv" else ",")
         header, rules = None, []
         for row in reader:
@@ -193,7 +193,7 @@ def read_rules(path, warn=None):
     p = Path(path)
     if p.suffix.lower() in (".csv", ".tsv"):
         return normalize(json.loads(csv_rules(p, warn)), p.stem)  # one cleanup path for every format
-    text = p.read_text(encoding="utf-8-sig").strip()
+    text = read_text(p, warn).strip()
     if is_link(text) and not text.startswith(("{", "[")):
         return rules_from_link(text)
     stem = re.sub(r"(\.prism)?\.json$", "", p.name, flags=re.I)
@@ -229,7 +229,7 @@ def rules_to_csv(data, original):
     delim = "\t" if Path(original).suffix.lower() == ".tsv" else ","
     comments, header = [], None
     try:
-        with open(original, newline="", encoding="utf-8-sig") as f:
+        with io.StringIO(read_text(original), newline="") as f:
             for line in f:
                 if line.lstrip().startswith("#") and header is None:
                     comments.append(line.rstrip("\r\n"))

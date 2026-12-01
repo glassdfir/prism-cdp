@@ -4,8 +4,10 @@ Loads one or more CSV/TSV lookup tables (files or folders) and indexes them by k
 IP addresses, domain suffixes, hostnames, users, hashes, path/registry prefixes, globs, regexes, or
 generic exact keys. Standard library only; makes no network requests.
 """
+import codecs
 import csv
 import fnmatch
+import io
 import ipaddress
 import os
 import re
@@ -86,6 +88,29 @@ CASED_KINDS = {"exact", "prefix", "glob", "regex"}
 MAX_HIGHLIGHT_VALUES = 20000
 # A path or URL prefix ends at one of these, so "https://x.com/login" covers "https://x.com/login?id=1"
 PREFIX_SEPS = "\\/:?#"
+
+
+def read_text(path, warn=None):
+    """A CSV, TSV or rules file as text, in whatever encoding Excel or Notepad saved it: UTF-8 (with or without a
+    byte-order mark), UTF-16 (Excel's "Unicode Text"), or Windows-1252 (Excel's plain "CSV" on Windows, where curly
+    quotes and dashes are single bytes like 0x92 that aren't valid UTF-8)."""
+    p = Path(path)
+    raw = p.read_bytes()
+    if raw.startswith((codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE)):
+        return raw.decode("utf-16")
+    try:
+        return raw.decode("utf-8-sig")
+    except UnicodeDecodeError as e:
+        line = raw.count(b"\n", 0, e.start) + 1
+        try:
+            text, enc = raw.decode("cp1252"), "Windows-1252"
+        except UnicodeDecodeError:
+            text, enc = raw.decode("latin-1"), "Latin-1"
+        if warn:
+            char = raw[e.start:e.start + 1].decode("cp1252" if enc == "Windows-1252" else "latin-1")
+            warn(f"{p.name}: not UTF-8 (byte 0x{raw[e.start]:02x}, {char!r}, on line {line}), read as {enc}. "
+                 f"Save it as \"CSV UTF-8\" in Excel to silence this.")
+        return text
 
 
 def _norm_header(h):
@@ -338,7 +363,7 @@ class LookupTable:
         header = None
         rows = []
 
-        with open(p, newline="", encoding="utf-8-sig") as f:
+        with io.StringIO(read_text(p, warn), newline="") as f:
             reader = csv.reader(f, delimiter=delim)
             for row in reader:
                 if not any(c.strip() for c in row):
@@ -880,7 +905,11 @@ class LookupEngine:
         mtimes = {}
         for path, explicit_keys in resolved:
             mtimes[path] = path.stat().st_mtime
-            tables.append(LookupTable(path, explicit_keys=explicit_keys, warn=warn))
+            try:
+                tables.append(LookupTable(path, explicit_keys=explicit_keys, warn=warn))
+            except (ValueError, csv.Error) as e:
+                msg = str(e)
+                raise ValueError(msg if msg.startswith(path.name + ":") else f"{path.name}: {msg}") from None
         self.tables = tables
         self._mtimes = mtimes
         return self.tables

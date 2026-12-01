@@ -40,7 +40,7 @@ IPv4,"\b(?:\d{1,3}\.){3}\d{1,3}\b",,#4c8dff,,,,low,
 - `flags`: any of `i m s u`. `color`: `#rrggbb` (one is picked if blank). `style`: `fill`, `underline`, `box` or `text`. `on`: blank or `yes` runs the rule, while `no`, `off`, `false` or `0` keeps it but skips it.
 - Header names aren't case-sensitive, and common alternatives work: `signature`/`title` for name, `regex` for pattern, `description`, `enabled`, `colour`.
 - **Any other column** (severity, MITRE ID, ticket, owner…) is shown on the hover card under the description.
-- Saved from Excel? That works too, including Excel's byte-order mark.
+- Saved from Excel? That works too, for rules and lookup tables alike: "CSV UTF-8", plain "CSV" on Windows (Windows-1252, where a curly apostrophe is byte 0x92), and "Unicode Text" (UTF-16). Anything that isn't UTF-8 gets a one-line note naming the file and the first odd character.
 
 ### Edit them in the page
 
