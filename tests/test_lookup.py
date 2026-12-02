@@ -649,6 +649,35 @@ class TestVSCode(unittest.TestCase):
         self.assertEqual(Path(paths[0]).parts[-3:], ("Programs", "Microsoft VS Code", "Code.exe"))
         self.assertTrue(any(p.endswith("Code - Insiders.exe") for p in paths))
 
+    def test_starts_prism_in_a_context_that_came_up_without_it(self):
+        from unittest import mock
+        sent, answer = [], {"value": "missing"}
+
+        class FakeCDP:
+            async def send(self, method, params=None, session=None, timeout=20):
+                sent.append((method, params))
+                return {"result": dict(answer)}
+
+        args = SimpleNamespace(off=False, verbose=False, rules=None, no_ui=False, context=0, no_copy=False,
+                               no_match=False, lookup=[])
+        prism = prism_cdp.Prism(FakeCDP(), args)
+
+        async def run(value):
+            sent.clear(); answer["value"] = value
+            prism.contexts[("s1", 7)] = "f1"
+            with mock.patch.object(prism_cdp.asyncio, "sleep", return_value=None) as _:
+                async def nosleep(*_a, **_k): return None
+                _.side_effect = nosleep
+                await prism.ensure_engine("s1", 7)
+            return sent
+
+        calls = asyncio.run(run("missing"))
+        self.assertEqual(len(calls), 2)
+        self.assertIn("__PRISM_RAN__", calls[0][1]["expression"])
+        self.assertIn("globalThis.__PRISM_START__", calls[1][1]["expression"])  # the engine, started there
+        self.assertEqual(len(asyncio.run(run("ok"))), 1)    # an engine already ran (or was removed with its x)
+        self.assertEqual(len(asyncio.run(run("skip"))), 1)  # not a page Prism covers
+
     def test_is_vscode(self):
         ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.107.0 "
               "Chrome/138.0.7204.251 Electron/37.7.0 Safari/537.36")

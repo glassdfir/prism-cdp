@@ -775,6 +775,26 @@ class Prism:
         c = p["context"]
         if c.get("name") == WORLD:
             self.contexts[(sid, c["id"])] = c.get("auxData", {}).get("frameId")
+            asyncio.ensure_future(self.ensure_engine(sid, c["id"]))
+
+    async def ensure_engine(self, sid, cid):
+        """Start Prism in a context of its world that came up without it. The script added for new documents covers
+        nearly every case, but a document rewritten in place (document.open, as VS Code does for every webview) can
+        get a fresh, empty context in older Chromium builds such as VS Code's, and nothing would run there."""
+        await asyncio.sleep(1.5)
+        if (sid, cid) not in self.contexts:
+            return
+        check = ("globalThis.__PRISM_RAN__ ? 'ok' : "
+                 "/^(https?|file|vscode-file|vscode-webview):$/.test(location.protocol) ? 'missing' : 'skip'")
+        try:
+            r = await self.cdp.send("Runtime.evaluate", {"expression": check, "contextId": cid, "returnByValue": True}, sid)
+            if r.get("result", {}).get("value") != "missing":
+                return
+            await self.cdp.send("Runtime.evaluate", {"expression": self.payload(), "contextId": cid}, sid)
+            if self.verbose:
+                log("started Prism in a frame that came up without it")
+        except (CDPError, asyncio.TimeoutError):
+            pass
 
     def on_ctx_destroyed(self, p, sid):
         self.contexts.pop((sid, p["executionContextId"]), None)
@@ -890,7 +910,8 @@ class Prism:
 
     async def status(self, all_frames=False):
         rows = await self.each_context("globalThis.prismHL ? prismHL.status() : "
-                                       "({ none: true, url: location.href, top: window === window.top })")
+                                       "({ none: true, url: location.href, top: window === window.top, "
+                                       "ran: !!globalThis.__PRISM_RAN__, error: globalThis.__PRISM_ERROR__ || '' })")
         missing = [v for *_, v in rows if v and v.get("none")
                    and re.match(r"(https?|file|vscode-file|vscode-webview):", v.get("url", ""))]
         rows = [r for r in rows if r[-1] and not r[-1].get("none")]
@@ -914,7 +935,9 @@ class Prism:
                           if v.get("shadows") else "")
                 print(f"  {v['hits']:>6} hits  frame  {v.get('text', 0):,} characters of text{shadow}  {v['url'][:90]}")
         for v in missing:
-            print(f"  Prism isn't running in {'tab' if v.get('top') else 'frame'} {v['url'][:100]}")
+            why = (f" (it stopped: {v['error']})" if v.get("error") else
+                   " (it started there and was removed, or stopped)" if v.get("ran") else " (it never started there)")
+            print(f"  Prism isn't running in {'tab' if v.get('top') else 'frame'}{why} {v['url'][:100]}")
 
     async def watch_lookup(self):
         if not self.lookups.specs or not self.lookups.needs_reload():

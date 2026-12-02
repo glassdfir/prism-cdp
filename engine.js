@@ -15,6 +15,8 @@
 // The run's promise, so the controller can wait for rules to be checked and running before it reports back
 globalThis.__PRISM_READY__ = (async () => {
   'use strict';
+  // An engine started in this context: the controller only starts one itself where none ever did
+  globalThis.__PRISM_RAN__ = true;
 
   const BOOT = globalThis.__PRISM_BOOT__ || {};
   // Characters of surrounding text shown on the hover card. Off (0) unless the controller's --context asks for it:
@@ -904,4 +906,7 @@ globalThis.__PRISM_READY__ = (async () => {
     catch (e) { console.warn('[Prism] Rules from the controller:', e.message); }
   } else panelCount(0);
   if (!dead && BOOT.notice && SHOW_UI) notice(BOOT.notice);
-})().catch((e) => console.warn('[Prism] Could not start on this page: ' + (e && e.message || e)));
+})().catch((e) => {
+  globalThis.__PRISM_ERROR__ = String(e && e.message || e);  // for status
+  console.warn('[Prism] Could not start on this page: ' + globalThis.__PRISM_ERROR__);
+});
