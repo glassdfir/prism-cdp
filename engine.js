@@ -261,7 +261,17 @@ globalThis.__PRISM_READY__ = (async () => {
     if (el.showPopover && !el.matches(':popover-open')) { try { el.showPopover(); } catch (e) {} }
   }
   let remountT = 0, remounts = 0;
+  // document.open() and write() replace the whole document in place, as VS Code does for every webview (the Claude
+  // extension's panel, Markdown previews): the old <html> goes, and with it every event listener on the window, the
+  // document and Prism's own card and control. Nothing here survives that, so Prism starts over on the new document.
+  const ROOT = document.documentElement;
   const guard = new MutationObserver(() => {
+    if (document.documentElement !== ROOT) {
+      if (dead) return;
+      window.prismHL && window.prismHL.stop();
+      if (typeof globalThis.__PRISM_START__ === 'function') setTimeout(globalThis.__PRISM_START__, 0);
+      return;
+    }
     if (remountT || (host.isConnected && (!SHOW_UI || pill.isConnected))) return;
     if (++remounts > 50) { guard.disconnect(); console.warn('[Prism] This page keeps removing the Prism control; leaving it off.'); return; }
     remountT = setTimeout(() => { remountT = 0; mount(host); if (SHOW_UI) mount(pill); }, 50);
@@ -689,6 +699,7 @@ globalThis.__PRISM_READY__ = (async () => {
       <span class="grow"></span><span class="to" id="to"></span><button id="cancel">Cancel</button><button class="primary" id="save">Save</button></div>
   </div>`);
   if (SHOW_UI) mount(pill);
+  guard.observe(document, { childList: true });  // the document itself: <html> being replaced
   guard.observe(document.documentElement, { childList: true });
   const $p = (id) => ps.getElementById(id);
   const canSave = () => typeof globalThis.__prismSave === 'function';  // the controller's channel, in this world only

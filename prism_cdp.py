@@ -564,7 +564,9 @@ class Prism:
         starter = self.starter_rules()
         boot = {"rules": self.merged_rules(), "autoRules": self.auto_rules(), "starter": starter, "lookup": bool(self.lookups), "enabled": self.enabled, "ui": not self.args.no_ui,
                 "contextChars": self.args.context, "copy": not self.args.no_copy, "match": not self.args.no_match, "saveTo": self.save_target().name, "notice": notice}
-        return f"globalThis.__PRISM_BOOT__ = {json.dumps(boot)};\n{self.engine}"
+        # The engine is wrapped in a function it can call again when a page rewrites its document (document.open)
+        return (f"globalThis.__PRISM_BOOT__ = {json.dumps(boot)};\n"
+                f"globalThis.__PRISM_START__ = () => {{\n{self.engine}\n}};\nglobalThis.__PRISM_START__();")
 
     def merged_rules(self):
         """The rules every tab gets: what lookups pinned this session, first (so it wins where it overlaps), then the
