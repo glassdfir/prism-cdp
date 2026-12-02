@@ -888,8 +888,12 @@ class Prism:
             f"globalThis.prismHL ? (prismHL.{'on' if on else 'off'}(), true) : false") if v)
         log(("on" if on else "off") + f" in {n} frame{'s' if n != 1 else ''}")
 
-    async def status(self):
-        rows = await self.each_context("globalThis.prismHL ? prismHL.status() : null")
+    async def status(self, all_frames=False):
+        rows = await self.each_context("globalThis.prismHL ? prismHL.status() : "
+                                       "({ none: true, url: location.href, top: window === window.top })")
+        missing = [v for *_, v in rows if v and v.get("none")
+                   and re.match(r"(https?|file|vscode-file|vscode-webview):", v.get("url", ""))]
+        rows = [r for r in rows if r[-1] and not r[-1].get("none")]
         tops = [v for *_, v in rows if v and v.get("top")]
         frames = [v for *_, v in rows if v and not v.get("top")]
         log(f"{len(self.sessions)} targets, {len(tops)} tabs, {len(frames)} frames with Prism, rules: "
@@ -902,8 +906,15 @@ class Prism:
             print(f"  {v['hits']:>6} hits  {v['rules']} rules  {'on ' if v['on'] else 'off'}  {v['url'][:100]}")
             for p in v.get("paused") or []:
                 print(f"          not running: {p}")
-        if frames:
-            print(f"  {sum(f['hits'] for f in frames):>6} hits in {len(frames)} embedded frames")
+        if frames and not (all_frames or self.verbose) and len(frames) > 8:
+            print(f"  {sum(f['hits'] for f in frames):>6} hits in {len(frames)} embedded frames (status -v lists them)")
+        elif frames:
+            for v in frames:
+                shadow = (f", plus {v['shadowText']:,} inside {v['shadows']} shadow root{'s' if v['shadows'] != 1 else ''}"
+                          if v.get("shadows") else "")
+                print(f"  {v['hits']:>6} hits  frame  {v.get('text', 0):,} characters of text{shadow}  {v['url'][:90]}")
+        for v in missing:
+            print(f"  Prism isn't running in {'tab' if v.get('top') else 'frame'} {v['url'][:100]}")
 
     async def watch_lookup(self):
         if not self.lookups.specs or not self.lookups.needs_reload():
@@ -957,7 +968,7 @@ class Prism:
 
 
 HELP = """commands:
-  status         tabs, hit counts, rules that aren't running
+  status         tabs, hit counts, rules that aren't running (status -v: every embedded frame)
   on | off       turn highlighting on or off everywhere
   reload         re-read the rules and lookup files now (they also reload when changed)
   rules <path>   switch to another rules file (CSV, TSV, .prism.json or a Prism rule link)
@@ -1259,7 +1270,7 @@ async def main():
                 elif cmd == "help":
                     print(HELP)
                 elif cmd == "status":
-                    await prism.status()
+                    await prism.status(all_frames=rest.strip() == "-v")
                 elif cmd in ("on", "off"):
                     await prism.set_enabled(cmd == "on")
                 elif cmd == "reload":

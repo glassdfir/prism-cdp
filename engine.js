@@ -845,7 +845,22 @@ globalThis.__PRISM_READY__ = (async () => {
     load: async (linkOrJson) => useRules(await parseRules(linkOrJson)),
     on() { if (rules.length) start(); panelCount(total); },
     off() { stop(); panelCount(total); },
-    status() { return { url: location.href, top: TOP, on, rules: rules.length, paused: all.concat(autoRules).filter((r) => r.paused).map((r) => `${r.name} (${r.paused})`), hits: total }; },
+    status() {
+      // How much text the frame has, and how much of it is inside open shadow roots, which Prism doesn't look into
+      let shadows = 0, shadowText = 0;
+      const walk = (root) => {
+        for (const el of root.querySelectorAll('*')) {
+          if (!el.shadowRoot) continue;
+          shadows++; shadowText += (el.shadowRoot.textContent || '').replace(/\s+/g, '').length; walk(el.shadowRoot);
+        }
+      };
+      try { walk(document); } catch (e) {}
+      let text = 0;
+      const tw = document.createTreeWalker(document.body || document.documentElement, NodeFilter.SHOW_TEXT);
+      for (let n; (n = tw.nextNode());) if (!n.parentElement || !n.parentElement.closest('script,style,noscript,template')) text += n.data.replace(/\s+/g, '').length;
+      return { url: location.href, top: TOP, on, rules: rules.length, paused: all.concat(autoRules).filter((r) => r.paused).map((r) => `${r.name} (${r.paused})`), hits: total,
+        text, shadows, shadowText, dead };
+    },
     notice,
     _lookupResult(reqId, results) {
       const req = pendingLookups.get(reqId);
