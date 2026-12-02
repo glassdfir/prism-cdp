@@ -17,6 +17,7 @@ globalThis.__PRISM_READY__ = (async () => {
   'use strict';
   // An engine started in this context: the controller only starts one itself where none ever did
   globalThis.__PRISM_RAN__ = true;
+  globalThis.__PRISM_STARTING__ = Date.now();  // the controller's watchdog leaves a frame alone while it starts
 
   const BOOT = globalThis.__PRISM_BOOT__ || {};
   // Characters of surrounding text shown on the hover card. Off (0) unless the controller's --context asks for it:
@@ -36,7 +37,16 @@ globalThis.__PRISM_READY__ = (async () => {
   let TOP = true; try { TOP = window.top === window; } catch (e) { TOP = false; }
   const SHOW_UI = TOP && BOOT.ui !== false;
   // Injected at document start: wait for the page to exist before adding anything
-  if (document.readyState === 'loading') await new Promise((r) => document.addEventListener('DOMContentLoaded', r, { once: true }));
+  // DOMContentLoaded doesn't always come after a document is rewritten in place (VS Code's webviews, in its older
+  // Chromium), so also check now and then, and go ahead after a few seconds regardless
+  if (document.readyState === 'loading') {
+    await new Promise((r) => {
+      document.addEventListener('DOMContentLoaded', r, { once: true });
+      const t0 = Date.now(), poll = setInterval(() => {
+        if (document.readyState !== 'loading' || (document.body && Date.now() - t0 > 3000)) { clearInterval(poll); r(); }
+      }, 100);
+    });
+  }
 
   if (window.prismHL) window.prismHL.stop();
   if (typeof CSS === 'undefined' || !CSS.highlights || typeof Highlight === 'undefined') { console.warn('[Prism] This client has no CSS Custom Highlight API.'); return; }
@@ -271,7 +281,8 @@ globalThis.__PRISM_READY__ = (async () => {
     if (document.documentElement !== ROOT) {
       if (dead) return;
       window.prismHL && window.prismHL.stop();
-      if (typeof globalThis.__PRISM_START__ === 'function') setTimeout(globalThis.__PRISM_START__, 0);
+      // Right away, not on a timer: in VS Code's Chromium a timer set here didn't always fire
+      if (typeof globalThis.__PRISM_START__ === 'function') globalThis.__PRISM_START__();
       return;
     }
     if (remountT || (host.isConnected && (!SHOW_UI || pill.isConnected))) return;
@@ -825,7 +836,7 @@ globalThis.__PRISM_READY__ = (async () => {
   if (BOOT.starter) $p('starter').onclick = () => intoDraft(BOOT.starter);
   $p('rules').onclick = () => { if ($p('box').hidden) openEditor(); else $p('box').hidden = true; };
   $p('tog').onclick = () => { if (on) stop(); else if (rules.length) start(); panelCount(total); };
-  $p('x').onclick = () => window.prismHL.stop();
+  $p('x').onclick = () => { globalThis.__PRISM_REMOVED__ = true; window.prismHL.stop(); };  // the controller leaves it off
   // Typing in the editor must not reach the page's keyboard shortcuts or input handlers
   ['keydown', 'keyup', 'keypress', 'input', 'beforeinput', 'paste', 'copy', 'cut'].forEach((t) => pill.addEventListener(t, (e) => e.stopPropagation()));
 

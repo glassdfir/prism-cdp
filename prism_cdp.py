@@ -103,6 +103,10 @@ def browser_paths(kind):
         return ["microsoft-edge", "microsoft-edge-stable", "microsoft-edge-beta", "microsoft-edge-dev"]
     return ["google-chrome", "google-chrome-stable", "google-chrome-beta", "google-chrome-unstable",
             "chromium", "chromium-browser"]
+# Is Prism running here? Missing: no engine, nobody removed it with its x, none starting in the last 6 seconds, and a
+# page Prism covers. If one is started while another is still starting, whichever finishes last stops the other.
+HEALTH_CHECK = ("globalThis.prismHL || globalThis.__PRISM_REMOVED__ || Date.now() - (globalThis.__PRISM_STARTING__ || 0) < 6000 "
+                "? 'ok' : /^(https?|file|vscode-file|vscode-webview):$/.test(location.protocol) ? 'missing' : 'skip'")
 DEFAULT_PORT = 61455  # used by a bare --port or --attach, and on Windows
 PROFILES = Path.home() / ".prism-cdp"  # one profile folder per browser: edge-profile, chrome-profile
 # Start the browser in its own process group, so Ctrl+C in this terminal reaches only the controller
@@ -777,24 +781,43 @@ class Prism:
             self.contexts[(sid, c["id"])] = c.get("auxData", {}).get("frameId")
             asyncio.ensure_future(self.ensure_engine(sid, c["id"]))
 
-    async def ensure_engine(self, sid, cid):
+    def on_document_opened(self, p, sid):
+        """A frame's document was rewritten in place (document.open). The engine restarts itself there; check it did."""
+        frame = (p.get("frame") or {}).get("id")
+        for (s, cid), f in list(self.contexts.items()):
+            if s == sid and f == frame:
+                asyncio.ensure_future(self.ensure_engine(sid, cid, delay=2.5))
+
+    async def ensure_engine(self, sid, cid, delay=1.5):
         """Start Prism in a context of its world that came up without it. The script added for new documents covers
         nearly every case, but a document rewritten in place (document.open, as VS Code does for every webview) can
         get a fresh, empty context in older Chromium builds such as VS Code's, and nothing would run there."""
-        await asyncio.sleep(1.5)
+        await asyncio.sleep(delay)
         if (sid, cid) not in self.contexts:
             return
-        check = ("globalThis.__PRISM_RAN__ ? 'ok' : "
-                 "/^(https?|file|vscode-file|vscode-webview):$/.test(location.protocol) ? 'missing' : 'skip'")
+        # Missing: no engine here and nobody removed it with its x. A frame still starting up gets a second engine,
+        # and whichever finishes last stops the other, so there's never more than one
         try:
-            r = await self.cdp.send("Runtime.evaluate", {"expression": check, "contextId": cid, "returnByValue": True}, sid)
-            if r.get("result", {}).get("value") != "missing":
-                return
-            await self.cdp.send("Runtime.evaluate", {"expression": self.payload(), "contextId": cid}, sid)
-            if self.verbose:
-                log("started Prism in a frame that came up without it")
+            r = await self.cdp.send("Runtime.evaluate", {"expression": HEALTH_CHECK, "contextId": cid, "returnByValue": True}, sid)
+            if r.get("result", {}).get("value") == "missing":
+                await self.restart_engine(sid, cid)
         except (CDPError, asyncio.TimeoutError):
             pass
+
+    async def restart_engine(self, sid, cid):
+        await self.cdp.send("Runtime.evaluate", {"expression": self.payload(), "contextId": cid}, sid)
+        if self.verbose:
+            log("started Prism again in a frame that had lost it")
+
+    async def watchdog(self):
+        """Every few seconds, put Prism back in any frame that should have it and doesn't. In VS Code a webview's
+        frame loses its engine when VS Code rewrites the frame, sometimes long after the frame first appeared."""
+        for sid, cid, value in await self.each_context(HEALTH_CHECK, timeout=3):
+            if value == "missing":
+                try:
+                    await self.restart_engine(sid, cid)
+                except (CDPError, asyncio.TimeoutError):
+                    pass
 
     def on_ctx_destroyed(self, p, sid):
         self.contexts.pop((sid, p["executionContextId"]), None)
@@ -832,6 +855,7 @@ class Prism:
         c.on("Runtime.executionContextsCleared", self.on_ctx_cleared)
         c.on("Runtime.consoleAPICalled", self.on_console)
         c.on("Runtime.bindingCalled", self.on_binding)
+        c.on("Page.documentOpened", self.on_document_opened)
         await c.send("Target.setDiscoverTargets", {"discover": True})
         await c.send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True,
                                               "filter": [{"type": "page"}]})
@@ -953,9 +977,13 @@ class Prism:
 
     async def watch_rules(self):
         """Reload when the rules file changes, or when a newer one lands in the folder or pattern --rules names."""
+        tick = 0
         while True:
             await asyncio.sleep(1)
             await self.watch_lookup()
+            tick += 1
+            if tick % 3 == 0:
+                await self.watchdog()
             spec = self.args.rules
             if not spec or is_link(spec):
                 continue

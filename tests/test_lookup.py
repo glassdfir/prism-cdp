@@ -673,10 +673,45 @@ class TestVSCode(unittest.TestCase):
 
         calls = asyncio.run(run("missing"))
         self.assertEqual(len(calls), 2)
-        self.assertIn("__PRISM_RAN__", calls[0][1]["expression"])
+        self.assertEqual(calls[0][1]["expression"], prism_cdp.HEALTH_CHECK)
         self.assertIn("globalThis.__PRISM_START__", calls[1][1]["expression"])  # the engine, started there
         self.assertEqual(len(asyncio.run(run("ok"))), 1)    # an engine already ran (or was removed with its x)
         self.assertEqual(len(asyncio.run(run("skip"))), 1)  # not a page Prism covers
+
+    def test_watchdog_restarts_only_frames_that_lost_prism(self):
+        sent = []
+
+        class FakeCDP:
+            async def send(self, method, params=None, session=None, timeout=20):
+                sent.append((session, params.get("contextId"), params["expression"]))
+                if params["expression"] == prism_cdp.HEALTH_CHECK:
+                    return {"result": {"value": {1: "ok", 2: "missing", 3: "skip"}[params["contextId"]]}}
+                return {"result": {}}
+
+        args = SimpleNamespace(off=False, verbose=False, rules=None, no_ui=False, context=0, no_copy=False,
+                               no_match=False, lookup=[])
+        prism = prism_cdp.Prism(FakeCDP(), args)
+        prism.contexts = {("s1", 1): "f1", ("s1", 2): "f2", ("s2", 3): "f3"}
+        asyncio.run(prism.watchdog())
+        restarted = [(sid, cid) for sid, cid, expr in sent if "__PRISM_START__" in expr]
+        self.assertEqual(restarted, [("s1", 2)])
+
+    def test_health_check(self):
+        cases = {
+            "running": ("globalThis.prismHL = {};", "ok"),
+            "removed with its x": ("globalThis.__PRISM_REMOVED__ = true;", "ok"),
+            "still starting": ("globalThis.__PRISM_STARTING__ = Date.now();", "ok"),
+            "lost it": ("globalThis.__PRISM_STARTING__ = Date.now() - 60000;", "missing"),
+        }
+        for name, (setup, want) in cases.items():
+            script = ("const location = { protocol: 'vscode-webview:' };" + setup
+                      + f"console.log({prism_cdp.HEALTH_CHECK});")
+            res = run_js("(() => {" + script + "})()")
+            if res is None:
+                self.skipTest("no JavaScript runtime (node or jsc)")
+            self.assertEqual(res.stdout.strip(), want, name)
+        res = run_js("(() => { const location = { protocol: 'chrome:' }; console.log(" + prism_cdp.HEALTH_CHECK + "); })()")
+        self.assertEqual(res.stdout.strip(), "skip")
 
     def test_is_vscode(self):
         ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.107.0 "
