@@ -615,6 +615,49 @@ class TestCardLinks(unittest.TestCase):
         self.assertIn('href="https://a.example/%22onmouseover=alert(1)"', out)
 
 
+class TestVSCode(unittest.TestCase):
+    """--vscode: find VS Code, launch it with a port, and pick it up again later (2026-12-02)."""
+
+    def test_find_browser_kinds(self):
+        for choice in ("vscode", "code", "VS Code", "/Applications/Visual Studio Code.app/Contents/MacOS/Code",
+                       "/usr/share/code/code", "Code - Insiders.exe", "/x/Electron"):
+            self.assertEqual(prism_cdp.find_browser(choice)[1], "vscode", choice)
+        for choice, kind in (("codex", "chrome"), ("edge", "edge"), ("/opt/google/chrome/chrome", "chrome"),
+                             ("/usr/bin/microsoft-edge", "edge")):
+            self.assertEqual(prism_cdp.find_browser(choice)[1], kind, choice)
+
+    def test_mac_reads_the_executable_name_from_the_app(self):
+        import plistlib
+        from unittest import mock
+        home = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, home)
+        contents = home / "Applications" / "Visual Studio Code.app" / "Contents"
+        contents.mkdir(parents=True)
+        with open(contents / "Info.plist", "wb") as f:
+            plistlib.dump({"CFBundleExecutable": "Code"}, f)
+        with mock.patch.object(prism_cdp, "IS_WIN", False), mock.patch.object(prism_cdp.sys, "platform", "darwin"), \
+                mock.patch.object(prism_cdp.Path, "home", return_value=home):
+            paths = prism_cdp.vscode_paths()
+        self.assertIn(str(contents / "MacOS" / "Code"), paths)
+        self.assertIn(str(contents / "MacOS" / "Electron"), paths)  # VS Code before 1.110
+
+    def test_windows_paths(self):
+        from unittest import mock
+        env = {"LOCALAPPDATA": r"C:\Users\g\AppData\Local", "ProgramFiles": r"C:\Program Files"}
+        with mock.patch.object(prism_cdp, "IS_WIN", True), mock.patch.dict(prism_cdp.os.environ, env, clear=True):
+            paths = prism_cdp.vscode_paths()
+        self.assertEqual(Path(paths[0]).parts[-3:], ("Programs", "Microsoft VS Code", "Code.exe"))
+        self.assertTrue(any(p.endswith("Code - Insiders.exe") for p in paths))
+
+    def test_is_vscode(self):
+        ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Code/1.107.0 "
+              "Chrome/138.0.7204.251 Electron/37.7.0 Safari/537.36")
+        self.assertTrue(prism_cdp.is_vscode({"User-Agent": ua}))
+        self.assertTrue(prism_cdp.is_vscode({"User-Agent": ua.replace("Code/", "Code - Insiders/")}))
+        self.assertFalse(prism_cdp.is_vscode({"User-Agent": "Mozilla/5.0 ... Chrome/138.0 Safari/537.36 Edg/138.0"}))
+        self.assertFalse(prism_cdp.is_vscode(None))
+
+
 class TestEngineJS(unittest.TestCase):
     JSC = Path("/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Helpers/jsc")
 

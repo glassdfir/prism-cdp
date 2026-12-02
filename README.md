@@ -157,6 +157,21 @@ Recent Chrome and Edge versions ignore the remote-debugging switches when used w
 & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=61455 --user-data-dir="$HOME\.prism-cdp\chrome-profile"
 ```
 
+## VS Code
+
+Prism CDP works in Visual Studio Code too, since it's built on the same engine as Edge and Chrome:
+
+```sh
+python3 prism_cdp.py --vscode --lookup lookups/ C:\cases\case01\evidence.log
+```
+
+- **A separate VS Code window** with its own profile, so it runs beside your usual one. Your extensions are shared; settings and sign-ins start fresh in `~/.prism-cdp/vscode-profile` (or `--profile`). Files and folders named on the command line open in it.
+- **Highlights the editor, the explorer, panels and Markdown and other previews.** Not the integrated terminal: it draws its text as an image, so there's no text to highlight.
+- **Long lines just work.** VS Code's editor cuts each line into pieces of about 50 characters, even through the middle of a hash or a URL, so Prism matches each editor line as a whole and maps the hits back onto the pieces. Only the lines on screen exist in the page, so the rest are highlighted as you scroll to them.
+- **It always uses a port** (61455 by default): VS Code can't take the private pipe. The same caution applies as for Edge on Windows: any program running as you can drive that window while it's open.
+- **It stays open when Prism quits**, since it's an editor holding your work, and its port stays open until you close the window. Run `--vscode` again and Prism picks that window back up instead of opening another.
+- Started VS Code yourself? `code --remote-debugging-port=61455 --user-data-dir=<folder>` then `python3 prism_cdp.py --attach`. Check your organization allows it first: open `http://127.0.0.1:61455/json/version` in a browser, and JSON means it does.
+
 ## Commands
 
 Type these at the `prism_cdp.py` prompt:

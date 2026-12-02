@@ -57,8 +57,35 @@ WORLD = "prism"
 SAVE_BINDING = "__prismSave"      # exposed only in Prism's isolated world: page scripts can't call it
 LOOKUP_BINDING = "__prismLookup"  # hover card asks Python to enrich a hit from local lookup tables
 PIN_BINDING = "__prismPin"        # hover card asks Python to pin a lookup match as a session rule
+def vscode_paths():
+    """Where VS Code's own executable lives (stable, then Insiders). Not the `code` command: on every OS that's a
+    launcher that hands off to the editor and exits, so the debugging port would never be ours."""
+    if IS_WIN:
+        roots = [os.environ.get(k) for k in ("LOCALAPPDATA", "ProgramFiles", "ProgramFiles(x86)")]
+        names = [("Microsoft VS Code", "Code.exe"), ("Microsoft VS Code Insiders", "Code - Insiders.exe")]
+        return [str(Path(r, *(["Programs"] if r == os.environ.get("LOCALAPPDATA") else []), d, exe))
+                for d, exe in names for r in roots if r]
+    if sys.platform == "darwin":
+        out = []
+        for base in ("/Applications", str(Path.home() / "Applications")):
+            for app in ("Visual Studio Code", "Visual Studio Code - Insiders"):
+                contents = Path(base, app + ".app", "Contents")
+                try:  # the executable was renamed from Electron in VS Code 1.110: ask the app what it's called now
+                    import plistlib
+                    with open(contents / "Info.plist", "rb") as f:
+                        out.append(str(contents / "MacOS" / plistlib.load(f)["CFBundleExecutable"]))
+                except (OSError, KeyError, ValueError):
+                    pass
+                out += [str(contents / "MacOS" / n) for n in ("Code", "Electron")]
+        return out
+    return ["/usr/share/code/code", "/usr/share/code-insiders/code-insiders", "/snap/code/current/usr/share/code/code",
+            "/opt/visual-studio-code/code"]
+
+
 def browser_paths(kind):
     """Where Edge or Chrome usually lives on this OS: stable first, then the preview channels."""
+    if kind == "vscode":
+        return vscode_paths()
     if IS_WIN:
         roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA")]
         if kind == "edge":
@@ -948,30 +975,45 @@ async def ws_url(target):
         if u.path not in ("", "/"):
             return target
         target = f"http://{u.hostname}:{u.port or 80}"  # a bare ws://host:port: ask that port for the browser's URL
+    info = await cdp_version(target)
+    return info.get("webSocketDebuggerUrl") if info else None
+
+
+async def cdp_version(target):
+    """What a debugging port says about itself (/json/version: Browser, User-Agent, webSocketDebuggerUrl), or None."""
     base = target if "://" in target else f"http://127.0.0.1:{target}"
 
     def get():
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))  # CDP is local: never proxy it
             with opener.open(base.rstrip("/") + "/json/version", timeout=2) as r:
-                return json.load(r)["webSocketDebuggerUrl"]
+                return json.load(r)
         except Exception:
             return None
     return await asyncio.get_running_loop().run_in_executor(None, get)
 
 
+def is_vscode(info):
+    """True if a /json/version answer comes from VS Code (its user agent names Code/1.x, or Code - Insiders)."""
+    return bool(info) and bool(re.search(r"\bCode(?: - Insiders)?/\d", info.get("User-Agent", "")))
+
+
 def find_browser(choice):
-    """choice: "edge", "chrome", a path or command name, or None (Edge, then Chrome).
-    Returns (executable, kind), kind being "edge" or "chrome" (it names the profile folder), or (None, kind)."""
+    """choice: "edge", "chrome", "vscode", a path or command name, or None (Edge, then Chrome).
+    Returns (executable, kind), kind being "edge", "chrome" or "vscode" (it names the profile folder), or (None, kind)."""
     choice = choice or os.environ.get("PRISM_BROWSER") or ""
     key = choice.strip().lower()
     if key in ("edge", "msedge", "microsoft-edge"):
         order = ["edge"]
     elif key in ("chrome", "google-chrome", "chromium"):
         order = ["chrome"]
+    elif key in ("vscode", "vs code", "code", "visual studio code"):
+        order = ["vscode"]
     elif key:
         exe = shutil.which(choice) or (choice if os.path.exists(choice) else None)
-        return exe, "edge" if "edge" in key else "chrome"
+        name = Path(key).name
+        kind = "edge" if "edge" in name else "vscode" if re.search(r"(^|[^a-z])code([^a-z]|$)|electron", name) else "chrome"
+        return exe, kind
     else:
         order = ["edge", "chrome"]
     for kind in order:
@@ -1004,6 +1046,10 @@ async def main():
     ap.add_argument("--browser", help="edge, chrome, or a path to any Chromium browser (default: Edge, or Chrome if "
                                       "Edge isn't installed; or set PRISM_BROWSER)")
     ap.add_argument("--chrome", dest="browser", action="store_const", const="chrome", help="same as --browser chrome")
+    ap.add_argument("--vscode", dest="browser", action="store_const", const="vscode",
+                    help="highlight in Visual Studio Code instead: opens a separate VS Code window (its own profile, your "
+                         "extensions) with a debugging port, and leaves it open when Prism quits. Files and folders "
+                         "named on the command line open in it")
     ap.add_argument("--profile", help=f"profile folder for the launched browser (default: {PROFILES}/edge-profile "
                                       f"or chrome-profile)")
     ap.add_argument("--browser-arg", action="append", default=[], metavar="ARG",
@@ -1051,6 +1097,14 @@ async def main():
             LookupEngine(args.lookup).load()
     except (ValueError, OSError) as e:
         sys.exit(f"lookup: {e}")
+    if not args.attach and find_browser(args.browser)[1] == "vscode":
+        # The VS Code window from an earlier run stays open, port and all: pick it up again instead of failing
+        port = args.port or DEFAULT_PORT
+        if is_vscode(await cdp_version(str(port))):
+            log(f"VS Code from an earlier run is still open on port {port}: attaching to it"
+                + (". Open the files from its window; files named on the command line only open in a new one"
+                   if args.urls else ""))
+            args.attach, args.kind, args.urls, args.port = str(port), "vscode", [], port
     if args.attach:
         ws = await ws_url(args.attach)
         if not ws:
@@ -1063,6 +1117,7 @@ async def main():
         log("attached to", ws)
     else:
         exe, kind = find_browser(args.browser)
+        args.kind = kind
         if not exe:
             asked = args.browser or os.environ.get("PRISM_BROWSER")
             what = {"edge": "Microsoft Edge", "chrome": "Google Chrome"}.get((asked or "").lower(), asked) \
@@ -1070,8 +1125,17 @@ async def main():
             sys.exit(f"{what}: not found. Pass --browser with the path to the browser, or set PRISM_BROWSER.")
         args.profile = args.profile or str(PROFILES / f"{kind}-profile")
         Path(args.profile).mkdir(parents=True, exist_ok=True)
-        cmd = [exe, f"--user-data-dir={args.profile}", "--no-first-run",
-               "--no-default-browser-check"] + (["--headless=new"] if args.headless else []) + args.browser_arg
+        if kind == "vscode":
+            # VS Code: its own window and profile (so it runs beside your usual one, sharing your extensions), files
+            # and folders from the command line, and a port: Electron apps don't take a debugging pipe. It's left
+            # open on quit, since it's an editor holding your work, not a window Prism opened for browsing.
+            cmd = [exe, f"--user-data-dir={args.profile}"] + args.browser_arg + [os.path.abspath(u) for u in args.urls]
+            args.urls = []
+            args.port = DEFAULT_PORT if args.port is None else args.port
+            args.keep_open = True
+        else:
+            cmd = [exe, f"--user-data-dir={args.profile}", "--no-first-run",
+                   "--no-default-browser-check"] + (["--headless=new"] if args.headless else []) + args.browser_arg
         if args.port is None and IS_WIN:
             args.port = DEFAULT_PORT  # Python can't hand the browser a pipe on Windows, so it always uses a port
         if args.port is not None:
@@ -1106,6 +1170,13 @@ async def main():
                     ws = await ws_url(str(args.port))
                     if ws:
                         break
+            if not ws and kind == "vscode":
+                if proc.poll() is None:
+                    proc.terminate()
+                sys.exit(f"VS Code didn't open a debugging port. If a VS Code window using {args.profile} is already "
+                         f"open, it took the request instead: close that window, or start it yourself with "
+                         f"--remote-debugging-port={args.port or DEFAULT_PORT} and use --attach. Port {args.port} may "
+                         f"also be taken by another program (--port 0 picks any free port).")
             if not ws:
                 if proc.poll() is None:
                     proc.terminate()
@@ -1115,6 +1186,10 @@ async def main():
             transport = WebSocketTransport()
             await transport.connect(ws)
             log(f"launched {Path(exe).name} with debugging port 127.0.0.1:{port} (profile {args.profile})")
+            if kind == "vscode":
+                log("VS Code stays open when Prism quits, and so does its port until you close that window. "
+                    "Highlighting covers the editor, panels and previews; the terminal draws its text as an image, "
+                    "so it can't be highlighted.")
         else:
             transport = PipeTransport()
             await transport.launch(cmd + ["--remote-debugging-pipe"])
@@ -1258,8 +1333,8 @@ async def main():
         return
     if args.attach or (args.keep_open and proc):
         await prism.detach()
-        log("Prism removed from every page; browser left running" +
-            (f" with port {args.port} open." if args.port else "."))
+        log("Prism removed from every page; " + ("VS Code" if getattr(args, "kind", None) == "vscode" else "browser") + " left running" +
+            (f" with port {args.port} open until you close it." if args.port else "."))
         await transport.close()
     elif proc:
         try:

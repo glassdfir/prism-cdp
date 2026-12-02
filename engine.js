@@ -27,8 +27,10 @@ globalThis.__PRISM_READY__ = (async () => {
   let lookupOn = BOOT.lookup === true;
   const canLookup = () => lookupOn && typeof globalThis.__prismLookup === 'function';
   const canPin = () => typeof globalThis.__prismPin === 'function';
-  // Web pages and local files only: leave edge://, about:, devtools and extension pages alone
-  if (!/^(https?|file):$/.test(location.protocol)) return;
+  // Web pages, local files and VS Code's own windows and previews: leave edge://, about:, devtools and extension
+  // pages alone
+  if (!/^(https?|file|vscode-file|vscode-webview):$/.test(location.protocol)) return;
+  const VSCODE = location.protocol === 'vscode-file:';
   let TOP = true; try { TOP = window.top === window; } catch (e) { TOP = false; }
   const SHOW_UI = TOP && BOOT.ui !== false;
   // Injected at document start: wait for the page to exist before adding anything
@@ -42,6 +44,9 @@ globalThis.__PRISM_READY__ = (async () => {
   const PALETTE = ['#4c8dff', '#3ecf8e', '#f2a93b', '#ef5b5b', '#a78bfa', '#22d3ee', '#ec4899', '#facc15', '#fb923c', '#84cc16', '#14b8a6', '#94a3b8'];
   const MAX_NODE = 20000;       // characters: longer text nodes are skipped
   const MAX_PER_NODE = 500;     // hits per rule per text node
+  const plain = (s) => s.replace(/\u00a0/g, ' ');
+  // A hit's text: stored for hits that span several pieces of an editor line, otherwise read from its text node
+  const hitText = (node, h) => h.text ?? plain(node.data.slice(h.s, h.e));
   const SKIP = 'script,style,noscript,textarea,input,select,option,svg,math,template';
   const BOUNDARY = '[role="listitem"],[role="article"],[role="row"],li,article,tr,blockquote,pre,[data-tid*="message"],[data-tid*="chat-pane-item"]';
 
@@ -93,10 +98,51 @@ globalThis.__PRISM_READY__ = (async () => {
     total -= list.length;
     hits.delete(node);
   }
+  // VS Code's editor (Monaco) cuts each line into pieces of about 50 characters, even through the middle of a hash or
+  // a URL, so in an editor a whole line is matched as one string and each match mapped back onto its pieces
+  const lineOf = (node) => (node.parentElement ? node.parentElement.closest('.view-line') : null);
+  const linesDone = new Set();  // lines already matched in this pass: every piece of a line leads back to it
+  function processLine(line) {
+    forget(line);
+    if (!on || !rules.length || !line.isConnected || skipParent(line)) return;
+    const nodes = [], starts = [];
+    let joined = '', n;
+    const w = document.createTreeWalker(line, NodeFilter.SHOW_TEXT);
+    while ((n = w.nextNode())) { nodes.push(n); starts.push(joined.length); joined += plain(n.data); }
+    if (joined.length < 2 || joined.length > MAX_NODE || !/\S/.test(joined)) return;
+    // The piece and offset for a position in the line; a match's end lands at the end of the piece before a cut
+    const at = (pos, end) => {
+      let i = nodes.length - 1;
+      while (i > 0 && (end ? starts[i] >= pos : starts[i] > pos)) i--;
+      return [nodes[i], pos - starts[i]];
+    };
+    const list = [];
+    for (const r of rules) {
+      r.re.lastIndex = 0;
+      let m, k = 0;
+      while ((m = r.re.exec(joined)) !== null) {
+        if (!m[0].length) { r.re.lastIndex++; continue; }
+        const s = m.index, e = s + m[0].length, range = new Range();
+        range.setStart(...at(s, false)); range.setEnd(...at(e, true));
+        CSS.highlights.get('prism-' + r.id).add(range);
+        list.push({ rid: r.id, s, e, text: m[0], g: m.length > 1 ? { l: m.slice(1), n: m.groups || null } : null, range });
+        if (++k >= MAX_PER_NODE) break;
+      }
+    }
+    if (list.length) { hits.set(line, list); total += list.length; }
+  }
   function processNode(node) {
+    const line = lineOf(node);
+    if (line) {
+      if (!linesDone.size) queueMicrotask(() => linesDone.clear());
+      if (!linesDone.has(line)) { linesDone.add(line); processLine(line); }
+      return;
+    }
     forget(node);
     if (!on || !rules.length || !node.isConnected) return;
-    const t = node.data;
+    // Non-breaking spaces read as spaces (same length, so offsets hold): VS Code's editor draws runs of spaces with
+    // them, and so does many a web page's &nbsp;, and a rule with a space in it should still match
+    const t = plain(node.data);
     if (t.length < 2 || t.length > MAX_NODE || !/\S/.test(t) || skipParent(node.parentElement)) return;
     const list = [];
     for (const r of rules) {
@@ -294,6 +340,10 @@ globalThis.__PRISM_READY__ = (async () => {
     return out + esc(text.slice(last));
   }
   function context(node, h) {
+    if (node.nodeType === 1) {  // an editor line: the line is the context
+      const full = plain(node.textContent || ''), a = Math.max(0, h.s - ctxChars), b = Math.min(full.length, h.e + ctxChars);
+      return { before: (a > 0 ? '…' : '') + full.slice(a, h.s), match: full.slice(h.s, h.e), after: full.slice(h.e, b) + (b < full.length ? '…' : '') };
+    }
     // Climb for more text, but never past one message: a list item, an article or a chat item
     let el = node.parentElement;
     for (let i = 0; i < 8 && el && el.parentElement && !el.matches(BOUNDARY) && (el.textContent || '').length < ctxChars * 2 + (h.e - h.s); i++) {
@@ -372,7 +422,7 @@ globalThis.__PRISM_READY__ = (async () => {
       return `<div class="hit" data-i="${i}">
         <div class="head"><span class="chip" data-bg="${r.color}"></span><b>${esc(r.name)}</b></div>
         ${notes(r) ? `<div class="desc">${rich(notes(r))}</div>` : ''}
-        ${SHOW_MATCH ? `<div class="val mono">${esc(node.data.slice(h.s, h.e))}</div>` : ''}${groups}
+        ${SHOW_MATCH ? `<div class="val mono">${esc(hitText(node, h))}</div>` : ''}${groups}
         ${cx ? `<div class="ctx mono">${esc(cx.before)}<mark data-bg="rgba(${R},${G},${B},.4)">${esc(cx.match)}</mark>${esc(cx.after)}</div>` : ''}
         <div class="enrich" data-enrich="${i}"></div>
         ${COPY ? `<div class="act"><button data-copy="val">Copy match</button>${cx ? '<button data-copy="ctx">Copy context</button>' : ''}${i === 0 ? '<span class="brand">Prism</span>' : ''}</div>` : ''}
@@ -385,7 +435,7 @@ globalThis.__PRISM_READY__ = (async () => {
     if (canLookup()) {
       list.forEach((h, i) => {
         const r = byId.get(h.rid);
-        requestLookup(i, h, node, node.data.slice(h.s, h.e), r.name, h.g);
+        requestLookup(i, h, node, hitText(node, h), r.name, h.g);
       });
     }
   }
@@ -421,7 +471,7 @@ globalThis.__PRISM_READY__ = (async () => {
     }
     const { node, list } = card._data, h = list[+b.closest('.hit').dataset.i];
     const cx = b.dataset.copy === 'ctx' ? context(node, h) : null;
-    const text = !cx ? node.data.slice(h.s, h.e) : cx.before.replace(/^…/, '') + cx.match + cx.after.replace(/…$/, '');
+    const text = !cx ? hitText(node, h) : cx.before.replace(/^…/, '') + cx.match + cx.after.replace(/…$/, '');
     try { await navigator.clipboard.writeText(text); b.textContent = 'Copied'; } catch (err) { b.textContent = 'Copy blocked'; }
   });
   host.addEventListener('mouseenter', () => { overCard = true; clearTimeout(hideT); });
@@ -433,7 +483,8 @@ globalThis.__PRISM_READY__ = (async () => {
     return null;
   }
   function hitAt(x, y) {
-    const node = caretNode(x, y);
+    let node = caretNode(x, y);
+    if (node && !hits.has(node) && node.nodeType === 3) node = lineOf(node) || node;  // a piece of an editor line
     const list = node && hits.get(node);
     if (!list) return null;
     const under = list.filter((h) => Array.from(h.range.getClientRects()).some((r) => x >= r.left - 1 && x <= r.right + 1 && y >= r.top - 1 && y <= r.bottom + 1));
@@ -592,7 +643,8 @@ globalThis.__PRISM_READY__ = (async () => {
   const pill = document.createElement('div');
   pill.setAttribute('data-prism-tip', '');
   pill.setAttribute('popover', 'manual');
-  pill.style.cssText = 'all:initial;position:fixed;z-index:2147483647;right:16px;bottom:16px';
+  // In VS Code, sit above the status bar rather than on it
+  pill.style.cssText = `all:initial;position:fixed;z-index:2147483647;right:16px;bottom:${VSCODE ? 34 : 16}px`;
   const ps = pill.attachShadow({ mode: 'closed' });
   styled(ps, `<style>
     :host { all: initial; }
